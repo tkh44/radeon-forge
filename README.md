@@ -5,6 +5,7 @@ A zero-Python, native C++20 hybrid RDNA 4 (`gfx1201`) LLM inference engine, 24-l
 Loads pretrained SmolLM2-1.7B-Instruct weights directly from `safetensors` with zero ML frameworks at runtime — no PyTorch, llama.cpp, ONNX Runtime, ROCm, or Python.
 
 > Using Windows or WSL2? See [docs/windows.md](docs/windows.md) for PowerShell and WSL2 interop instructions.
+> Want to adapt this approach to NVIDIA or another GPU? See [docs/prompt.md](docs/prompt.md) for the design goals, cross-GPU mapping, and reusable prompt template.
 
 ## Architecture
 
