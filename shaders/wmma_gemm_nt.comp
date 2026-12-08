@@ -1,0 +1,114 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Optimized RDNA 4 (gfx1201) Wave32 FP16->FP32 WMMA GEMM:
+//   C_f32[M, N] = alpha * (A_f32[M, K] * B_f16[N, K]^T) + beta * C_f32[M, N]
+// Uses 128-bit vectorized loads (vec4 for A, uvec4 for B) + 16x16x16 WMMA cores.
+
+layout(local_size_x = 32, local_size_y = 2, local_size_z = 2) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { vec4 data[]; } bufA;
+layout(set = 0, binding = 1) readonly buffer BufB { uvec4 data[]; } bufB;
+layout(set = 0, binding = 2) buffer BufC { float data[]; } bufC;
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    float alpha;
+    float beta;
+} pc;
+
+const uint TK = 32;
+const uint STRIDE_K = 40;
+shared float16_t sA[64 * STRIDE_K];
+shared float16_t sB[64 * STRIDE_K];
+shared float sOut[64 * 64];
+
+void main() {
+    const uint wg_m = gl_WorkGroupID.y * 64u;
+    const uint wg_n = gl_WorkGroupID.x * 64u;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg_y = gl_LocalInvocationID.y;
+    const uint sg_x = gl_LocalInvocationID.z;
+    const uint K4 = pc.K >> 2;
+    const uint K8 = pc.K >> 3;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint k0 = 0; k0 < pc.K; k0 += TK) {
+        for (uint v = tid; v < 512u; v += 128u) {
+            uint r = v >> 3;
+            uint c4 = v & 7u;
+            uint gm = wg_m + r;
+            uint gk4 = (k0 >> 2) + c4;
+            vec4 val = (gm < pc.M && gk4 < K4) ? bufA.data[gm * K4 + gk4] : vec4(0.0);
+            uint dst = r * STRIDE_K + (c4 << 2);
+            sA[dst + 0u] = float16_t(val.x);
+            sA[dst + 1u] = float16_t(val.y);
+            sA[dst + 2u] = float16_t(val.z);
+            sA[dst + 3u] = float16_t(val.w);
+        }
+        for (uint v = tid; v < 256u; v += 128u) {
+            uint r = v >> 2;
+            uint c8 = v & 3u;
+            uint gn = wg_n + r;
+            uint gk8 = (k0 >> 3) + c8;
+            uvec4 raw = (gn < pc.N && gk8 < K8) ? bufB.data[gn * K8 + gk8] : uvec4(0u);
+            uint dst = r * STRIDE_K + (c8 << 3);
+            vec2 p0 = unpackHalf2x16(raw.x);
+            vec2 p1 = unpackHalf2x16(raw.y);
+            vec2 p2 = unpackHalf2x16(raw.z);
+            vec2 p3 = unpackHalf2x16(raw.w);
+            sB[dst + 0u] = float16_t(p0.x); sB[dst + 1u] = float16_t(p0.y);
+            sB[dst + 2u] = float16_t(p1.x); sB[dst + 3u] = float16_t(p1.y);
+            sB[dst + 4u] = float16_t(p2.x); sB[dst + 5u] = float16_t(p2.y);
+            sB[dst + 6u] = float16_t(p3.x); sB[dst + 7u] = float16_t(p3.y);
+        }
+        barrier();
+
+        for (uint kk = 0; kk < TK; kk += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA[2];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB[2];
+
+            for (uint i = 0; i < 2; ++i) {
+                coopMatLoad(matA[i], sA, (sg_y * 32u + i * 16u) * STRIDE_K + kk, STRIDE_K, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint j = 0; j < 2; ++j) {
+                coopMatLoad(matB[j], sB, (sg_x * 32u + j * 16u) * STRIDE_K + kk, STRIDE_K, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            for (uint i = 0; i < 2; ++i) {
+                for (uint j = 0; j < 2; ++j) {
+                    acc[i][j] = coopMatMulAdd(matA[i], matB[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            uint dst_off = (sg_y * 32u + i * 16u) * 64u + (sg_x * 32u + j * 16u);
+            coopMatStore(acc[i][j], sOut, dst_off, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    barrier();
+
+    for (uint idx = tid; idx < 64u * 64u; idx += 128u) {
+        uint r = idx >> 6;
+        uint c = idx & 63u;
+        uint gm = wg_m + r;
+        uint gn = wg_n + c;
+        if (gm < pc.M && gn < pc.N) {
+            float val = pc.alpha * sOut[idx];
+            if (pc.beta != 0.0) val += pc.beta * bufC.data[gm * pc.N + gn];
+            bufC.data[gm * pc.N + gn] = val;
+        }
+    }
+}

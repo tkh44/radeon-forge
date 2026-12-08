@@ -1,0 +1,110 @@
+#version 460
+
+// Exact Causal Multi-Head Attention Backward (2-pass, zero atomics):
+//   pass == 0: Dispatch (seq_len, n_heads), computes dS[h, t, s] and dQ[t, h, d]
+//   pass == 1: Dispatch (seq_len, n_kv_heads), computes dK[s, kv_h, d] and dV[s, kv_h, d]
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer DOBuf   { float data[]; } doBuf;
+layout(set = 0, binding = 1) readonly buffer QBuf    { float data[]; } qBuf;
+layout(set = 0, binding = 2) readonly buffer KBuf    { float data[]; } kBuf;
+layout(set = 0, binding = 3) readonly buffer VBuf    { float data[]; } vBuf;
+layout(set = 0, binding = 4) readonly buffer ProbBuf { float data[]; } probBuf;
+layout(set = 0, binding = 5) buffer DSBuf            { float data[]; } dsBuf;
+layout(set = 0, binding = 6) writeonly buffer DQBuf  { float data[]; } dqBuf;
+layout(set = 0, binding = 7) writeonly buffer DKBuf  { float data[]; } dkBuf;
+layout(set = 0, binding = 8) writeonly buffer DVBuf  { float data[]; } dvBuf;
+
+layout(push_constant) uniform PC {
+    uint seq_len;
+    uint dim;
+    uint kv_dim;
+    uint head_dim;
+    uint kv_repeat;
+    uint pass_id;
+} pc;
+
+shared float s_do[128];
+shared float s_dp[2048];
+shared float s_red[128];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    float inv_sqrt_d = inversesqrt(float(pc.head_dim));
+
+    if (pc.pass_id == 0u) {
+        uint t = gl_WorkGroupID.x;
+        uint h = gl_WorkGroupID.y;
+        if (t >= pc.seq_len) return;
+        uint kv_h = h / pc.kv_repeat;
+
+        if (lane < pc.head_dim) {
+            s_do[lane] = doBuf.data[t * pc.dim + h * pc.head_dim + lane];
+        }
+        barrier();
+
+        // Compute dP[s] = dot(dO[t, h], V[s, kv_h]) and D = sum_s P[s] * dP[s]
+        float local_D = 0.0;
+        uint p_base = (h * pc.seq_len + t) * pc.seq_len;
+        for (uint s = lane; s <= t; s += 128u) {
+            uint v_off = s * pc.kv_dim + kv_h * pc.head_dim;
+            float dp = 0.0;
+            for (uint d = 0u; d < pc.head_dim; ++d) {
+                dp = fma(s_do[d], vBuf.data[v_off + d], dp);
+            }
+            s_dp[s] = dp;
+            local_D = fma(probBuf.data[p_base + s], dp, local_D);
+        }
+        s_red[lane] = local_D;
+        barrier();
+        for (uint st = 64u; st > 0u; st >>= 1u) {
+            if (lane < st) s_red[lane] += s_red[lane + st];
+            barrier();
+        }
+        float D = s_red[0];
+        barrier();
+
+        // Compute dS[h, t, s] = P * (dP - D) * inv_sqrt_d
+        for (uint s = lane; s <= t; s += 128u) {
+            float ds = probBuf.data[p_base + s] * (s_dp[s] - D) * inv_sqrt_d;
+            s_dp[s] = ds;
+            dsBuf.data[p_base + s] = ds;
+        }
+        for (uint s = t + 1u + lane; s < pc.seq_len; s += 128u) {
+            dsBuf.data[p_base + s] = 0.0;
+        }
+        barrier();
+
+        // Compute dQ[t, h, d] = sum_{s <= t} dS[h, t, s] * K[s, kv_h, d]
+        if (lane < pc.head_dim) {
+            float acc = 0.0;
+            uint k_col = kv_h * pc.head_dim + lane;
+            for (uint s = 0u; s <= t; ++s) {
+                acc = fma(s_dp[s], kBuf.data[s * pc.kv_dim + k_col], acc);
+            }
+            dqBuf.data[t * pc.dim + h * pc.head_dim + lane] = acc;
+        }
+    } else {
+        // pass_id == 1: Dispatch (seq_len, n_kv_heads)
+        uint s = gl_WorkGroupID.x;
+        uint kv_h = gl_WorkGroupID.y;
+        if (s >= pc.seq_len || lane >= pc.head_dim) return;
+
+        float acc_k = 0.0;
+        float acc_v = 0.0;
+        uint h0 = kv_h * pc.kv_repeat;
+        for (uint r = 0u; r < pc.kv_repeat; ++r) {
+            uint h = h0 + r;
+            uint col = h * pc.head_dim + lane;
+            uint h_base = h * pc.seq_len * pc.seq_len;
+            for (uint t = s; t < pc.seq_len; ++t) {
+                uint ts = h_base + t * pc.seq_len + s;
+                acc_k = fma(dsBuf.data[ts], qBuf.data[t * pc.dim + col], acc_k);
+                acc_v = fma(probBuf.data[ts], doBuf.data[t * pc.dim + col], acc_v);
+            }
+        }
+        uint out_idx = s * pc.kv_dim + kv_h * pc.head_dim + lane;
+        dkBuf.data[out_idx] = acc_k;
+        dvBuf.data[out_idx] = acc_v;
+    }
+}

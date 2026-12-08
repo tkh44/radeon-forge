@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Zero-Python native launcher for radeon-forge from WSL2.
+set -eu
+cd -- "$(dirname -- "$0")"
+if [[ ! -f "build/radeon-forge.exe" ]]; then
+    echo "Build radeon-forge first with: powershell.exe -ExecutionPolicy Bypass -File build.ps1" >&2
+    exit 1
+fi
+if [[ $# == 0 ]]; then set -- chat; fi
+exec ./build/radeon-forge.exe "$@"

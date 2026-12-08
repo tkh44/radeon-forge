@@ -1,0 +1,48 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer DYBuf  { float data[]; } dyBuf;
+layout(set = 0, binding = 1) readonly buffer XBuf   { float data[]; } xBuf;
+layout(set = 0, binding = 2) readonly buffer WBuf   { float16_t data[]; } wBuf;
+layout(set = 0, binding = 3) readonly buffer RmsBuf { float data[]; } rmsBuf;
+layout(set = 0, binding = 4) buffer DXBuf           { float data[]; } dxBuf;
+
+layout(push_constant) uniform PC {
+    uint seq_len;
+    uint dim;
+    uint w_offset;
+    float beta;
+} pc;
+
+shared float s_red[128];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (t >= pc.seq_len) return;
+
+    uint base = t * pc.dim;
+    float inv_rms = rmsBuf.data[t];
+    float dot = 0.0;
+    for (uint i = lane; i < pc.dim; i += 128u) {
+        float u = dyBuf.data[base + i] * float(wBuf.data[pc.w_offset + i]);
+        dot = fma(u, xBuf.data[base + i], dot);
+    }
+    s_red[lane] = dot;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lane < s) s_red[lane] += s_red[lane + s];
+        barrier();
+    }
+    float coeff = (inv_rms * inv_rms * s_red[0]) / float(pc.dim);
+
+    for (uint i = lane; i < pc.dim; i += 128u) {
+        float u = dyBuf.data[base + i] * float(wBuf.data[pc.w_offset + i]);
+        float grad = inv_rms * (u - xBuf.data[base + i] * coeff);
+        if (pc.beta != 0.0) grad += pc.beta * dxBuf.data[base + i];
+        dxBuf.data[base + i] = grad;
+    }
+}

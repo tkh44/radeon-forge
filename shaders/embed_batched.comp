@@ -1,0 +1,24 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Tokens { int ids[]; } toks;
+layout(set = 0, binding = 1) readonly buffer Table { float16_t data[]; } tbl;
+layout(set = 0, binding = 2) writeonly buffer Out { float data[]; } outBuf;
+
+layout(push_constant) uniform PC {
+    uint seq_len;
+    uint dim;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.seq_len * pc.dim;
+    if (idx >= total) return;
+    uint t = idx / pc.dim;
+    uint d = idx % pc.dim;
+    uint tok = uint(toks.ids[t]);
+    outBuf.data[idx] = float(tbl.data[tok * pc.dim + d]);
+}

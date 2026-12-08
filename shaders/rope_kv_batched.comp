@@ -1,0 +1,76 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Batched split-half RoPE (forward when dir > 0, inverse backward when dir < 0)
+// + optional write into FP16 persistent KV cache (when write_cache != 0).
+// Q: [seq_len, dim], K: [seq_len, kv_dim], V: [seq_len, kv_dim]
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) buffer QBuf { float data[]; } qBuf;
+layout(set = 0, binding = 1) buffer KBuf { float data[]; } kBuf;
+layout(set = 0, binding = 2) readonly buffer VBuf { float data[]; } vBuf;
+layout(set = 0, binding = 3) writeonly buffer KCache { float16_t data[]; } kCache;
+layout(set = 0, binding = 4) writeonly buffer VCache { float16_t data[]; } vCache;
+
+layout(push_constant) uniform PC {
+    uint seq_len;
+    uint pos_offset;
+    uint dim;
+    uint kv_dim;
+    uint head_dim;
+    uint layer;
+    uint max_seq;
+    float theta;
+    float dir;        // +1.0 for forward, -1.0 for backward inverse rotation
+    uint write_cache; // 1 to write FP16 KV cache, 0 for training/backward
+} pc;
+
+void main() {
+    uint half_hd = pc.head_dim >> 1;
+    uint pairs_per_tok = pc.dim >> 1;
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.seq_len * pairs_per_tok) return;
+
+    uint t = idx / pairs_per_tok;
+    uint pair_idx = idx % pairs_per_tok;
+    uint head = pair_idx / half_hd;
+    uint j = pair_idx % half_hd;
+
+    uint pos = pc.pos_offset + t;
+    float freq = pow(pc.theta, -float(2u * j) / float(pc.head_dim));
+    float angle = float(pos) * freq * pc.dir;
+    float c = cos(angle);
+    float s = sin(angle);
+
+    // Rotate Q (HF split-half: element j paired with element j + head_dim/2)
+    uint q0_idx = t * pc.dim + head * pc.head_dim + j;
+    uint q1_idx = q0_idx + half_hd;
+    float q0 = qBuf.data[q0_idx];
+    float q1 = qBuf.data[q1_idx];
+    qBuf.data[q0_idx] = q0 * c - q1 * s;
+    qBuf.data[q1_idx] = q0 * s + q1 * c;
+
+    // Rotate K and write K/V cache if head < n_kv_heads
+    uint kv_heads = pc.kv_dim / pc.head_dim;
+    if (head < kv_heads) {
+        uint k0_idx = t * pc.kv_dim + head * pc.head_dim + j;
+        uint k1_idx = k0_idx + half_hd;
+        float k0 = kBuf.data[k0_idx];
+        float k1 = kBuf.data[k1_idx];
+        float rk0 = k0 * c - k1 * s;
+        float rk1 = k0 * s + k1 * c;
+        kBuf.data[k0_idx] = rk0;
+        kBuf.data[k1_idx] = rk1;
+
+        if (pc.write_cache != 0u) {
+            uint cache_base = (pc.layer * pc.max_seq + pos) * pc.kv_dim + head * pc.head_dim;
+            // Store KV cache in ADJACENT-PAIR order so gfx1201 ASM decode matches HF RoPE!
+            // (Pair j and j + half_hd go into slots 2*j and 2*j+1 for K, while V stays native!)
+            kCache.data[cache_base + 2u * j]      = float16_t(rk0);
+            kCache.data[cache_base + 2u * j + 1u] = float16_t(rk1);
+            vCache.data[cache_base + j]           = float16_t(vBuf.data[k0_idx]);
+            vCache.data[cache_base + j + half_hd] = float16_t(vBuf.data[k1_idx]);
+        }
+    }
+}

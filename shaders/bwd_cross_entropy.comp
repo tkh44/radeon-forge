@@ -1,0 +1,64 @@
+#version 460
+
+// Masked Assistant-Only Softmax Cross-Entropy Loss + dLogits.
+// Dispatch: gx = seq_len, local_size_x = 128.
+// targets[t] < 0 means masked (prompt token): loss = 0, dLogits = 0.
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer Logits { float data[]; } logits;
+layout(set = 0, binding = 1) readonly buffer Targets { int ids[]; } targets;
+layout(set = 0, binding = 2) writeonly buffer Losses { float data[]; } losses;
+layout(set = 0, binding = 3) writeonly buffer DLogits { float data[]; } dLogits;
+
+layout(push_constant) uniform PC {
+    uint seq_len;
+    uint vocab;
+    float inv_valid_count; // 1.0 / number_of_scored_tokens
+} pc;
+
+shared float s_red[128];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (t >= pc.seq_len) return;
+
+    int target = targets.ids[t];
+    uint base = t * pc.vocab;
+    if (target < 0) {
+        if (lane == 0u) losses.data[t] = 0.0;
+        for (uint v = lane; v < pc.vocab; v += 128u) dLogits.data[base + v] = 0.0;
+        return;
+    }
+
+    float lmax = -1e30;
+    for (uint v = lane; v < pc.vocab; v += 128u) lmax = max(lmax, logits.data[base + v]);
+    s_red[lane] = lmax;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lane < s) s_red[lane] = max(s_red[lane], s_red[lane + s]);
+        barrier();
+    }
+    float m = s_red[0];
+    barrier();
+
+    float lsum = 0.0;
+    for (uint v = lane; v < pc.vocab; v += 128u) lsum += exp(logits.data[base + v] - m);
+    s_red[lane] = lsum;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lane < s) s_red[lane] += s_red[lane + s];
+        barrier();
+    }
+    float total = s_red[0];
+    float inv_total = 1.0 / total;
+    if (lane == 0u) {
+        losses.data[t] = log(total) + (m - logits.data[base + uint(target)]);
+    }
+
+    for (uint v = lane; v < pc.vocab; v += 128u) {
+        float p = exp(logits.data[base + v] - m) * inv_total;
+        float g = (p - ((v == uint(target)) ? 1.0 : 0.0)) * pc.inv_valid_count;
+        dLogits.data[base + v] = g;
+    }
+}

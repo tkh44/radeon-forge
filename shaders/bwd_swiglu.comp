@@ -1,0 +1,29 @@
+#version 460
+
+// Exact SwiGLU Backward:
+//   Forward: out = silu(g) * u,  silu(g) = g * sig(g)
+//   dUp   = dOut * silu(g)
+//   dGate = dOut * u * sig(g) * (1 + g * (1 - sig(g)))
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer DOutBuf  { float data[]; } dOutBuf;
+layout(set = 0, binding = 1) readonly buffer GateBuf  { float data[]; } gateBuf;
+layout(set = 0, binding = 2) readonly buffer UpBuf    { float data[]; } upBuf;
+layout(set = 0, binding = 3) writeonly buffer DGateBuf { float data[]; } dGateBuf;
+layout(set = 0, binding = 4) writeonly buffer DUpBuf   { float data[]; } dUpBuf;
+
+layout(push_constant) uniform PC {
+    uint count;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count) return;
+    float dy = dOutBuf.data[i];
+    float g = gateBuf.data[i];
+    float u = upBuf.data[i];
+    float sig = 1.0 / (1.0 + exp(-g));
+    float silu = g * sig;
+    dUpBuf.data[i] = dy * silu;
+    dGateBuf.data[i] = dy * u * sig * (1.0 + g * (1.0 - sig));
+}

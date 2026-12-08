@@ -1,0 +1,63 @@
+#version 460
+
+// GPU-Native Hybrid Vector + Corpus-Adaptive Sparse + Graph Memory Bank Scoring
+// Inspired by jxmorris12 ("LLMs can natively read and write entire vector databases").
+//   pass == 0: 1 workgroup (128 threads) per memory entry i:
+//              base_score[i] = w_dense * dot(query_vec, mem_vecs[i]) + w_sparse * sparse_scores[i]
+//   pass == 1: 1 thread per memory entry i:
+//              final_score[i] = base_score[i] + w_graph * sum_{k=0..3} link_w[i,k] * max(0, base_score[link_id[i,k]])
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer MemVecs   { float data[]; } memVecs;
+layout(set = 0, binding = 1) readonly buffer QueryVec  { float data[]; } queryVec;
+layout(set = 0, binding = 2) readonly buffer SparseSc  { float data[]; } sparseSc;
+layout(set = 0, binding = 3) readonly buffer LinkIds   { int data[]; }   linkIds;
+layout(set = 0, binding = 4) readonly buffer LinkW     { float data[]; } linkW;
+layout(set = 0, binding = 5) buffer BaseScores         { float data[]; } baseSc;
+layout(set = 0, binding = 6) writeonly buffer OutScore { float data[]; } outSc;
+
+layout(push_constant) uniform PC {
+    uint num_entries;
+    uint dim;
+    uint pass_id;
+    float w_dense;
+    float w_sparse;
+    float w_graph;
+} pc;
+
+shared float s_red[128];
+
+void main() {
+    if (pc.pass_id == 0u) {
+        uint entry = gl_WorkGroupID.x;
+        uint lane = gl_LocalInvocationID.x;
+        if (entry >= pc.num_entries) return;
+        uint base = entry * pc.dim;
+        float dot = 0.0;
+        for (uint d = lane; d < pc.dim; d += 128u) {
+            dot = fma(memVecs.data[base + d], queryVec.data[d], dot);
+        }
+        s_red[lane] = dot;
+        barrier();
+        for (uint s = 64u; s > 0u; s >>= 1u) {
+            if (lane < s) s_red[lane] += s_red[lane + s];
+            barrier();
+        }
+        if (lane == 0u) {
+            baseSc.data[entry] = pc.w_dense * s_red[0] + pc.w_sparse * sparseSc.data[entry];
+        }
+    } else {
+        uint entry = gl_GlobalInvocationID.x;
+        if (entry >= pc.num_entries) return;
+        float s = baseSc.data[entry];
+        float prop = 0.0;
+        uint off = entry * 4u;
+        for (uint k = 0u; k < 4u; ++k) {
+            int nb = linkIds.data[off + k];
+            if (nb >= 0 && uint(nb) < pc.num_entries) {
+                prop = fma(linkW.data[off + k], max(0.0, baseSc.data[uint(nb)]), prop);
+            }
+        }
+        outSc.data[entry] = s + pc.w_graph * prop;
+    }
+}

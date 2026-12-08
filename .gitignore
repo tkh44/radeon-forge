@@ -1,0 +1,7 @@
+build/
+data/*.rflora
+data/*.rfmem
+data/*.jsonl
+models/
+*.log
+__pycache__/

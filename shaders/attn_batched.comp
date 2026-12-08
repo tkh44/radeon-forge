@@ -1,0 +1,136 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Batched Causal Multi-Head Attention (handles both persistent-KV prefill and training).
+// Dispatch: gx = seq_len (query tokens), gy = n_heads
+// Each workgroup (128 threads) computes one (query_pos, head) output vector.
+// When use_cache == 1: reads K/V from persistent FP16 cache [layer, 0..pos_offset+t] (note: K cache is adjacent-paired!).
+// When use_cache == 0: reads K/V directly from FP32 K[0..t], V[0..t] (split-half) and saves softmax probs for backward!
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { float data[]; } qBuf;
+layout(set = 0, binding = 1) readonly buffer KBuf { float data[]; } kBuf;
+layout(set = 0, binding = 2) readonly buffer VBuf { float data[]; } vBuf;
+layout(set = 0, binding = 3) readonly buffer KCache { float16_t data[]; } kCache;
+layout(set = 0, binding = 4) readonly buffer VCache { float16_t data[]; } vCache;
+layout(set = 0, binding = 5) writeonly buffer OutBuf { float data[]; } outBuf;
+layout(set = 0, binding = 6) writeonly buffer ProbBuf { float data[]; } probBuf;
+
+layout(push_constant) uniform PC {
+    uint seq_len;
+    uint pos_offset;
+    uint dim;
+    uint kv_dim;
+    uint head_dim;
+    uint kv_repeat;
+    uint layer;
+    uint max_seq;
+    uint use_cache;   // 1 = prefill using persistent FP16 KV cache; 0 = training using FP32 K/V
+    uint save_probs;  // 1 = write softmax probabilities [n_heads, seq_len, seq_len] for backward
+} pc;
+
+shared float s_q[128];
+shared float s_scores[2048]; // supports up to 2048 context directly in LDS (8 KB)!
+shared float s_red[128];
+
+void main() {
+    uint q_t = gl_WorkGroupID.x;
+    uint head = gl_WorkGroupID.y;
+    uint lane = gl_LocalInvocationID.x;
+    if (q_t >= pc.seq_len) return;
+
+    uint kv_head = head / pc.kv_repeat;
+    uint half_hd = pc.head_dim >> 1;
+    uint total_k = (pc.use_cache != 0u) ? (pc.pos_offset + q_t + 1u) : (q_t + 1u);
+    float inv_sqrt_d = inversesqrt(float(pc.head_dim));
+
+    // Load Q[q_t, head] into shared memory
+    if (lane < pc.head_dim) {
+        if (pc.use_cache != 0u) {
+            // Reorder Q into adjacent-pair layout to match KCache!
+            uint j = lane >> 1;
+            uint src = ((lane & 1u) == 0u) ? j : (j + half_hd);
+            s_q[lane] = qBuf.data[q_t * pc.dim + head * pc.head_dim + src];
+        } else {
+            s_q[lane] = qBuf.data[q_t * pc.dim + head * pc.head_dim + lane];
+        }
+    }
+    barrier();
+
+    // 1. Compute dot products for k in [0, total_k)
+    float local_max = -1e30;
+    uint k_layer_base = pc.layer * pc.max_seq * pc.kv_dim + kv_head * pc.head_dim;
+    for (uint k = lane; k < total_k; k += 128u) {
+        float dot = 0.0;
+        if (pc.use_cache != 0u) {
+            uint koff = k_layer_base + k * pc.kv_dim;
+            for (uint d = 0u; d < pc.head_dim; ++d) {
+                dot = fma(s_q[d], float(kCache.data[koff + d]), dot);
+            }
+        } else {
+            uint koff = k * pc.kv_dim + kv_head * pc.head_dim;
+            for (uint d = 0u; d < pc.head_dim; ++d) {
+                dot = fma(s_q[d], kBuf.data[koff + d], dot);
+            }
+        }
+        float sc = dot * inv_sqrt_d;
+        s_scores[k] = sc;
+        local_max = max(local_max, sc);
+    }
+
+    s_red[lane] = local_max;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lane < s) s_red[lane] = max(s_red[lane], s_red[lane + s]);
+        barrier();
+    }
+    float max_val = s_red[0];
+    barrier();
+
+    float local_sum = 0.0;
+    for (uint k = lane; k < total_k; k += 128u) {
+        float e = exp(s_scores[k] - max_val);
+        s_scores[k] = e;
+        local_sum += e;
+    }
+    s_red[lane] = local_sum;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lane < s) s_red[lane] += s_red[lane + s];
+        barrier();
+    }
+    float inv_sum = 1.0 / s_red[0];
+    barrier();
+
+    for (uint k = lane; k < total_k; k += 128u) {
+        float p = s_scores[k] * inv_sum;
+        s_scores[k] = p;
+        if (pc.save_probs != 0u) {
+            probBuf.data[(head * pc.seq_len + q_t) * pc.seq_len + k] = p;
+        }
+    }
+    if (pc.save_probs != 0u) {
+        for (uint k = total_k + lane; k < pc.seq_len; k += 128u) {
+            probBuf.data[(head * pc.seq_len + q_t) * pc.seq_len + k] = 0.0;
+        }
+    }
+    barrier();
+
+    // 2. Weighted sum of V
+    if (lane < pc.head_dim) {
+        float acc = 0.0;
+        if (pc.use_cache != 0u) {
+            uint v_base = k_layer_base + lane;
+            for (uint k = 0u; k < total_k; ++k) {
+                acc = fma(s_scores[k], float(vCache.data[v_base + k * pc.kv_dim]), acc);
+            }
+        } else {
+            uint v_base = kv_head * pc.head_dim + lane;
+            for (uint k = 0u; k < total_k; ++k) {
+                acc = fma(s_scores[k], vBuf.data[k * pc.kv_dim + v_base], acc);
+            }
+        }
+        outBuf.data[q_t * pc.dim + head * pc.head_dim + lane] = acc;
+    }
+}

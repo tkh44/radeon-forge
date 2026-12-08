@@ -1,0 +1,418 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Radeon Forge · RX 9070 XT (gfx1201)</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0e1113;
+    --panel: #161b1f;
+    --panel-2: #1d2429;
+    --border: #2c353c;
+    --text: #eef1f4;
+    --muted: #9aa6b2;
+    --accent: #ff6b35;
+    --accent-soft: rgba(255, 107, 53, 0.14);
+    --green: #4ade80;
+    --blue: #60a5fa;
+    font: 14px/1.5 system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); }
+  header {
+    border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #191e23 0%, #121619 100%);
+    padding: 16px 24px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  .brand h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; display: flex; align-items: center; gap: 10px; }
+  .badge {
+    font: 600 11px/1 ui-monospace, Consolas, monospace;
+    padding: 4px 8px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    border: 1px solid rgba(255, 107, 53, 0.35);
+  }
+  .sub { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .stats-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .pill {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 11px;
+    font: 12px/1.3 ui-monospace, Consolas, monospace;
+  }
+  .pill strong { color: var(--green); }
+  main {
+    max-width: 1280px;
+    margin: 0 auto;
+    padding: 20px 24px 36px;
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 18px;
+  }
+  @media (max-width: 960px) { main { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .card-head {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--panel-2);
+  }
+  .card-head h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .controls {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--border);
+    background: #13181b;
+    align-items: center;
+    font-size: 12px;
+  }
+  label { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
+  select, input[type="text"], input[type="number"], textarea {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 9px;
+    font: inherit;
+  }
+  button {
+    background: var(--accent);
+    color: #fff;
+    border: 0;
+    border-radius: 7px;
+    padding: 7px 14px;
+    font: 600 13px/1.2 inherit;
+    cursor: pointer;
+  }
+  button.secondary {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+  }
+  button:disabled { opacity: 0.5; cursor: wait; }
+  .chat-log {
+    flex: 1;
+    min-height: 360px;
+    max-height: 480px;
+    overflow-y: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .msg {
+    padding: 10px 13px;
+    border-radius: 10px;
+    max-width: 92%;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .msg.user { align-self: flex-end; background: #21303f; border: 1px solid #30475e; }
+  .msg.bot { align-self: flex-start; background: var(--panel-2); border: 1px solid var(--border); }
+  .msg .meta {
+    margin-top: 6px;
+    font: 11px/1.3 ui-monospace, Consolas, monospace;
+    color: var(--muted);
+  }
+  .presets {
+    padding: 8px 16px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    border-top: 1px solid var(--border);
+  }
+  .chip {
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 11px;
+    padding: 4px 9px;
+    border-radius: 999px;
+  }
+  .chip:hover { color: var(--text); border-color: var(--accent); }
+  .composer {
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    gap: 10px;
+  }
+  .composer input { flex: 1; }
+  .stack { display: flex; flex-direction: column; gap: 18px; }
+  .mem-body, .diag-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; }
+  .row { display: flex; gap: 8px; }
+  .row input[type="text"] { flex: 1; }
+  .mem-list {
+    max-height: 170px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: #111518;
+    padding: 8px 10px;
+    font: 12px/1.45 ui-monospace, Consolas, monospace;
+  }
+  .mem-item { padding: 4px 0; border-bottom: 1px solid #1e252b; }
+  .mem-item:last-child { border-bottom: 0; }
+  .tag { color: var(--blue); }
+  pre.out {
+    margin: 0;
+    background: #0b0e10;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font: 11.5px/1.45 ui-monospace, Consolas, monospace;
+    color: #c8d2dc;
+    max-height: 200px;
+    overflow: auto;
+    white-space: pre-wrap;
+  }
+</style>
+<header>
+  <div class="brand">
+    <h1>Radeon Forge <span class="badge">gfx1201 · RDNA 4</span></h1>
+    <div class="sub">Zero-Python C++20 · Vulkan 1.4 WMMA Prefill · Hand-Assembled gfx1201 Q4_0/FP16 ISA · 24-Layer LoRA · GPU Memory Bank</div>
+  </div>
+  <div class="stats-strip">
+    <div class="pill">WMMA Prefill <strong>3,449.8 tok/s</strong></div>
+    <div class="pill">Q4_0 ASM Decode <strong>251.8 tok/s</strong></div>
+    <div class="pill">Bandwidth <strong>578.5 GB/s</strong></div>
+    <div class="pill">24L LoRA Val PPL <strong>1.919</strong></div>
+  </div>
+</header>
+
+<main>
+  <section class="card">
+    <div class="card-head">
+      <h2>Live RX 9070 XT Persistent-KV Chat</h2>
+      <div class="row">
+        <button class="secondary" id="resetBtn" type="button">Reset KV</button>
+      </div>
+    </div>
+    <div class="controls">
+      <label>Backend
+        <select id="backend">
+          <option value="hybrid" selected>Hybrid (WMMA + gfx1201 ASM)</option>
+          <option value="asm">gfx1201 ASM Only</option>
+          <option value="vulkan">Vulkan WMMA Only</option>
+        </select>
+      </label>
+      <label>Quant
+        <select id="quant">
+          <option value="q4" selected>Q4_0 (ASM)</option>
+          <option value="fp16">FP16 (ASM)</option>
+        </select>
+      </label>
+      <label><input type="checkbox" id="useLora"> 24-Layer LoRA (merged)</label>
+      <label><input type="checkbox" id="useMem" checked> GPU Memory Bank</label>
+      <label>Tokens <input type="number" id="tokens" value="96" min="16" max="512" style="width:68px"></label>
+    </div>
+    <div class="chat-log" id="chatLog">
+      <div class="msg bot">Ready on AMD Radeon RX 9070 XT. First message loads weights (~3.5s) and keeps the persistent FP16 KV cache hot in VRAM across turns.<div class="meta">Tip: try toggling "24-Layer LoRA" with the Watch Report preset, or "GPU Memory Bank" with the Harbor Callsign preset.</div></div>
+    </div>
+    <div class="presets">
+      <button class="chip" type="button" data-prompt="Using the memory context, what is the harbor pilot callsign and emergency radio channel?">Harbor Callsign (Memory Bank)</button>
+      <button class="chip" type="button" data-prompt="Record this watch report. The bow light failed. We replaced its bulb.">Watch Report (24L LoRA)</button>
+      <button class="chip" type="button" data-prompt="Explain in two sentences why RDNA 4 Wave32 register reductions beat LDS barriers.">RDNA 4 Architecture</button>
+    </div>
+    <form class="composer" id="chatForm">
+      <input type="text" id="promptInput" placeholder="Ask SmolLM2-1.7B running natively on your RX 9070 XT..." autocomplete="off">
+      <button type="submit" id="sendBtn">Send</button>
+    </form>
+  </section>
+
+  <div class="stack">
+    <section class="card">
+      <div class="card-head">
+        <h2>GPU-Native Hybrid Memory Bank</h2>
+        <button class="secondary" id="refreshMemBtn" type="button">Refresh</button>
+      </div>
+      <div class="mem-body">
+        <div class="row">
+          <input type="text" id="memTag" value="ops" style="max-width:84px" placeholder="tag">
+          <input type="text" id="memText" placeholder="Add fact to GPU residual+sparse+graph bank...">
+          <button id="memAddBtn" type="button">Add</button>
+        </div>
+        <div class="row">
+          <input type="text" id="memQuery" placeholder="Query GPU memory bank (0.07 ms)...">
+          <button class="secondary" id="memQueryBtn" type="button">Query</button>
+        </div>
+        <div class="mem-list" id="memList">Loading entries...</div>
+        <pre class="out" id="memOut" hidden></pre>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Hardware Verification & Benchmark</h2>
+        <div class="row">
+          <button class="secondary" id="verifyBtn" type="button">Run Verify</button>
+          <button class="secondary" id="benchBtn" type="button">Run Bench</button>
+        </div>
+      </div>
+      <div class="diag-body">
+        <pre class="out" id="diagOut">Click "Run Verify" (24-layer parity + 10-probe LoRA grad check + Memory Bank) or "Run Bench" to execute live on your RX 9070 XT.</pre>
+      </div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+
+function appendMsg(cls, text, meta = '') {
+  const div = document.createElement('div');
+  div.className = 'msg ' + cls;
+  div.textContent = text;
+  if (meta) {
+    const m = document.createElement('div');
+    m.className = 'meta';
+    m.textContent = meta;
+    div.appendChild(m);
+  }
+  $('chatLog').appendChild(div);
+  $('chatLog').scrollTop = $('chatLog').scrollHeight;
+}
+
+async function postJson(url, body) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(body)
+  });
+  return r.json();
+}
+
+async function sendPrompt(text) {
+  if (!text.trim()) return;
+  appendMsg('user', text);
+  $('sendBtn').disabled = true;
+  $('promptInput').value = '';
+  try {
+    const res = await postJson('/api/chat', {
+      prompt: text,
+      backend: $('backend').value,
+      quant: $('quant').value,
+      tokens: Number($('tokens').value || 96),
+      use_lora: $('useLora').checked,
+      use_mem: $('useMem').checked
+    });
+    if (res.error) {
+      appendMsg('bot', 'Error: ' + res.error);
+    } else {
+      const s = res.stats || {};
+      const parts = [];
+      if (res.mem_info) parts.push(res.mem_info);
+      if (s.prefill_tokens !== undefined) {
+        parts.push(`prefill ${s.prefill_tokens} tok @ ${s.prefill_tps} tok/s | decode ${s.decode_tokens} tok @ ${s.decode_tps} tok/s | kv=${s.kv_pos}`);
+      }
+      appendMsg('bot', res.reply || '(empty)', parts.join(' · '));
+    }
+  } catch (e) {
+    appendMsg('bot', 'Request failed: ' + e);
+  } finally {
+    $('sendBtn').disabled = false;
+  }
+}
+
+$('chatForm').addEventListener('submit', e => {
+  e.preventDefault();
+  sendPrompt($('promptInput').value);
+});
+
+document.querySelectorAll('.chip').forEach(btn => {
+  btn.addEventListener('click', () => {
+    const p = btn.dataset.prompt;
+    if (p.includes('watch report')) $('useLora').checked = true;
+    if (p.includes('memory context')) $('useMem').checked = true;
+    sendPrompt(p);
+  });
+});
+
+$('resetBtn').addEventListener('click', async () => {
+  await postJson('/api/chat/reset', {});
+  appendMsg('bot', '[KV cache reset]');
+});
+
+async function refreshMem() {
+  const r = await fetch('/api/mem/list').then(x => x.json());
+  if (!r.entries || !r.entries.length) {
+    $('memList').textContent = 'No entries yet.';
+    return;
+  }
+  $('memList').replaceChildren(...r.entries.map(e => {
+    const row = document.createElement('div');
+    row.className = 'mem-item';
+    const tag = document.createElement('span');
+    tag.className = 'tag';
+    tag.textContent = `#${e.id} [${e.tag}] `;
+    row.append(tag, document.createTextNode(e.text));
+    return row;
+  }));
+}
+
+$('refreshMemBtn').addEventListener('click', refreshMem);
+
+$('memAddBtn').addEventListener('click', async () => {
+  const text = $('memText').value.trim();
+  if (!text) return;
+  $('memAddBtn').disabled = true;
+  const r = await postJson('/api/mem/add', {tag: $('memTag').value.trim() || 'note', text});
+  $('memText').value = '';
+  $('memOut').hidden = false;
+  $('memOut').textContent = (r.stdout || r.stderr || r.error || '').trim();
+  $('memAddBtn').disabled = false;
+  refreshMem();
+});
+
+$('memQueryBtn').addEventListener('click', async () => {
+  const q = $('memQuery').value.trim();
+  if (!q) return;
+  $('memQueryBtn').disabled = true;
+  const r = await postJson('/api/mem/query', {query: q, top: 3});
+  $('memOut').hidden = false;
+  $('memOut').textContent = (r.stdout || r.stderr || r.error || '').trim();
+  $('memQueryBtn').disabled = false;
+});
+
+$('verifyBtn').addEventListener('click', async () => {
+  $('verifyBtn').disabled = true;
+  $('diagOut').textContent = 'Running 24-layer parity + LoRA gradient check + GPU Memory Bank verification...';
+  const r = await postJson('/api/verify', {});
+  $('diagOut').textContent = (r.stdout || '') + (r.stderr || '');
+  $('verifyBtn').disabled = false;
+});
+
+$('benchBtn').addEventListener('click', async () => {
+  $('benchBtn').disabled = true;
+  $('diagOut').textContent = 'Running RX 9070 XT WMMA prefill + gfx1201 ASM Q4_0/FP16 decode benchmark...';
+  const r = await postJson('/api/bench', {});
+  $('diagOut').textContent = (r.stdout || '') + (r.stderr || '');
+  $('benchBtn').disabled = false;
+});
+
+refreshMem();
+</script>
+</html>

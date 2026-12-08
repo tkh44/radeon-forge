@@ -1,0 +1,101 @@
+#version 460
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// RDNA 4 (gfx1201) Wave32 WMMA GEMM (FP32 inputs, Transposed A):
+//   C_f32[M, N] = alpha * (A_f32[K, M]^T * B_f32[K, N]) + beta * C_f32[M, N]
+// Used for LoRA weight gradients: dB = dY^T @ H_lo and dA = dH_lo^T @ X!
+
+layout(local_size_x = 32, local_size_y = 2, local_size_z = 2) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float data[]; } bufA;
+layout(set = 0, binding = 1) readonly buffer BufB { float data[]; } bufB;
+layout(set = 0, binding = 2) buffer BufC { float data[]; } bufC;
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    float alpha;
+    float beta;
+} pc;
+
+const uint TK = 32;
+const uint STRIDE_A = 40; // [64, 32] transposed in LDS -> row = M, col = K
+const uint STRIDE_B = 72; // [32, 64] -> row = K, col = N
+shared float16_t sA[64 * STRIDE_A];
+shared float16_t sB[32 * STRIDE_B];
+shared float sOut[64 * 64];
+
+void main() {
+    const uint wg_m = gl_WorkGroupID.y * 64u;
+    const uint wg_n = gl_WorkGroupID.x * 64u;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg_y = gl_LocalInvocationID.y;
+    const uint sg_x = gl_LocalInvocationID.z;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc[2][2];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 2; ++j)
+            acc[i][j] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint k0 = 0; k0 < pc.K; k0 += TK) {
+        // Load A[K, M] transposed into sA[64, 32] (row=m, col=k)
+        for (uint idx = tid; idx < TK * 64u; idx += 128u) {
+            uint k = idx >> 6;  // 0..31
+            uint m = idx & 63u; // 0..63
+            uint gk = k0 + k;
+            uint gm = wg_m + m;
+            sA[m * STRIDE_A + k] = (gk < pc.K && gm < pc.M) ? float16_t(bufA.data[gk * pc.M + gm]) : float16_t(0.0);
+        }
+        // Load B[K, N] into sB[32, 64]
+        for (uint idx = tid; idx < TK * 64u; idx += 128u) {
+            uint k = idx >> 6;
+            uint n = idx & 63u;
+            uint gk = k0 + k;
+            uint gn = wg_n + n;
+            sB[k * STRIDE_B + n] = (gk < pc.K && gn < pc.N) ? float16_t(bufB.data[gk * pc.N + gn]) : float16_t(0.0);
+        }
+        barrier();
+
+        for (uint kk = 0; kk < TK; kk += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA[2];
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB[2];
+
+            for (uint i = 0; i < 2; ++i) {
+                coopMatLoad(matA[i], sA, (sg_y * 32u + i * 16u) * STRIDE_A + kk, STRIDE_A, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint j = 0; j < 2; ++j) {
+                coopMatLoad(matB[j], sB, kk * STRIDE_B + (sg_x * 32u + j * 16u), STRIDE_B, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (uint i = 0; i < 2; ++i) {
+                for (uint j = 0; j < 2; ++j) {
+                    acc[i][j] = coopMatMulAdd(matA[i], matB[j], acc[i][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint i = 0; i < 2; ++i) {
+        for (uint j = 0; j < 2; ++j) {
+            uint dst_off = (sg_y * 32u + i * 16u) * 64u + (sg_x * 32u + j * 16u);
+            coopMatStore(acc[i][j], sOut, dst_off, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    barrier();
+
+    for (uint idx = tid; idx < 64u * 64u; idx += 128u) {
+        uint r = idx >> 6;
+        uint c = idx & 63u;
+        uint gm = wg_m + r;
+        uint gn = wg_n + c;
+        if (gm < pc.M && gn < pc.N) {
+            float val = pc.alpha * sOut[idx];
+            if (pc.beta != 0.0) val += pc.beta * bufC.data[gm * pc.N + gn];
+            bufC.data[gm * pc.N + gn] = val;
+        }
+    }
+}

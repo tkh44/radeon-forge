@@ -1,0 +1,44 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 128) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf { float data[]; } inBuf;
+layout(set = 0, binding = 1) readonly buffer WBuf  { float16_t data[]; } wBuf;
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float data[]; } outBuf;
+layout(set = 0, binding = 3) writeonly buffer RmsBuf { float data[]; } rmsBuf;
+
+layout(push_constant) uniform PC {
+    uint seq_len;
+    uint dim;
+    uint w_offset;
+    float eps;
+} pc;
+
+shared float scratch[128];
+
+void main() {
+    uint t = gl_WorkGroupID.x;
+    if (t >= pc.seq_len) return;
+    uint lane = gl_LocalInvocationID.x;
+    uint base = t * pc.dim;
+
+    float sum = 0.0;
+    for (uint i = lane; i < pc.dim; i += 128u) {
+        float v = inBuf.data[base + i];
+        sum = fma(v, v, sum);
+    }
+    scratch[lane] = sum;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (lane < s) scratch[lane] += scratch[lane + s];
+        barrier();
+    }
+    float inv_rms = inversesqrt(scratch[0] / float(pc.dim) + pc.eps);
+    if (lane == 0u) rmsBuf.data[t] = inv_rms;
+
+    for (uint i = lane; i < pc.dim; i += 128u) {
+        outBuf.data[base + i] = float(wBuf.data[pc.w_offset + i]) * (inBuf.data[base + i] * inv_rms);
+    }
+}

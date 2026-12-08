@@ -1,0 +1,43 @@
+#version 460
+
+// Exact FP32 small-rank GEMM for LoRA forward & backward (rank <= 64):
+//   mode 0 (NT): C[M, N] = alpha * (A[M, K] * B[N, K]^T) + beta * C[M, N]
+//   mode 1 (NN): C[M, N] = alpha * (A[M, K] * B[K, N])   + beta * C[M, N]
+//   mode 2 (TN): C[M, N] = alpha * (A[K, M]^T * B[K, N]) + beta * C[M, N]
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0) readonly buffer BufA { float data[]; } bufA;
+layout(set = 0, binding = 1) readonly buffer BufB { float data[]; } bufB;
+layout(set = 0, binding = 2) buffer BufC { float data[]; } bufC;
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint mode;
+    float alpha;
+    float beta;
+} pc;
+
+void main() {
+    uint n = gl_GlobalInvocationID.x;
+    uint m = gl_GlobalInvocationID.y;
+    if (m >= pc.M || n >= pc.N) return;
+
+    float sum = 0.0;
+    if (pc.mode == 0u) {
+        uint a_off = m * pc.K;
+        uint b_off = n * pc.K;
+        for (uint k = 0u; k < pc.K; ++k) sum = fma(bufA.data[a_off + k], bufB.data[b_off + k], sum);
+    } else if (pc.mode == 1u) {
+        uint a_off = m * pc.K;
+        for (uint k = 0u; k < pc.K; ++k) sum = fma(bufA.data[a_off + k], bufB.data[k * pc.N + n], sum);
+    } else {
+        for (uint k = 0u; k < pc.K; ++k) sum = fma(bufA.data[k * pc.M + m], bufB.data[k * pc.N + n], sum);
+    }
+
+    uint c_idx = m * pc.N + n;
+    float res = pc.alpha * sum;
+    if (pc.beta != 0.0) res += pc.beta * bufC.data[c_idx];
+    bufC.data[c_idx] = res;
+}
