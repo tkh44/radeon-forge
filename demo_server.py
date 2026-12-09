@@ -2,6 +2,7 @@
 
 Keeps a persistent radeon-forge.exe chat subprocess warm so model weights stay
 resident in RX 9070 XT VRAM and multi-turn KV cache persists across messages.
+Supports multiple local checkpoints (Qwen3-4B, Qwen2.5-3B, SmolLM2-1.7B).
 """
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -10,16 +11,56 @@ from pathlib import Path
 import re
 import subprocess
 import threading
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parent
 EXE = ROOT / "build" / "radeon-forge.exe"
 DEFAULT_LORA = ROOT / "data" / "watch-log-24l.rflora"
-DEFAULT_MEM = ROOT / "data" / "ship_memory.rfmem"
 
 STATS_RE = re.compile(
     r"\[(\d+)\s+prefill\s+@\s+([\d.]+)\s+tok/s\s+\|\s+(\d+)\s+decode\s+@\s+([\d.]+)\s+tok/s\s+\|\s+kv=(\d+)\]"
 )
+
+
+def discover_models():
+    candidates = [
+        ("qwen3-4b", "Qwen3-4B-Instruct", ROOT / "models" / "qwen3-4b", False),
+        ("qwen2.5-3b", "Qwen2.5-3B-Instruct", ROOT / "models" / "qwen2.5-3b", False),
+        ("smollm2", "SmolLM2-1.7B-Instruct", ROOT / "models" / "smollm2", True),
+        ("smollm2", "SmolLM2-1.7B-Instruct", ROOT.parent / "radeon-lm" / "models" / "smollm2", True),
+    ]
+    found = []
+    seen = set()
+    for mid, label, path, supports_watch_lora in candidates:
+        if mid in seen:
+            continue
+        if (path / "config.json").exists() and (
+            (path / "model.safetensors").exists() or (path / "model.safetensors.index.json").exists()
+        ):
+            seen.add(mid)
+            found.append({
+                "id": mid,
+                "label": label,
+                "path": str(path),
+                "has_lora": supports_watch_lora and DEFAULT_LORA.exists(),
+            })
+    return found
+
+
+def resolve_model(model_id):
+    models = discover_models()
+    if not models:
+        raise RuntimeError("No local model checkpoints found.")
+    for m in models:
+        if m["id"] == model_id:
+            return m
+    return models[0]
+
+
+def mem_path_for(model_id):
+    if model_id == "smollm2":
+        return ROOT / "data" / "ship_memory.rfmem"
+    return ROOT / "data" / f"ship_memory_{model_id}.rfmem"
 
 
 class PersistentChatSession:
@@ -65,18 +106,21 @@ class PersistentChatSession:
 
     def _start_locked(self, cfg):
         self._close_locked()
+        model = resolve_model(cfg["model"])
         cmd = [
             str(EXE), "chat",
+            "--model", model["path"],
             "--backend", cfg["backend"],
             "--quant", cfg["quant"],
             "--tokens", str(cfg["tokens"]),
             "--temp", str(cfg["temp"]),
             "--context", "2048",
         ]
-        if cfg["use_lora"] and DEFAULT_LORA.exists():
+        if cfg["use_lora"] and model["has_lora"]:
             cmd += ["--lora", str(DEFAULT_LORA)]
-        if cfg["use_mem"] and DEFAULT_MEM.exists():
-            cmd += ["--memory", str(DEFAULT_MEM)]
+        mpath = mem_path_for(model["id"])
+        if cfg["use_mem"] and mpath.exists():
+            cmd += ["--memory", str(mpath)]
 
         self.proc = subprocess.Popen(
             cmd,
@@ -103,7 +147,6 @@ class PersistentChatSession:
             self.proc.stdin.flush()
             reply = self._read_until_prompt_locked()
 
-            # Drain stderr lines for this turn (mem hit line + stats line)
             stats = {}
             mem_info = ""
             while True:
@@ -134,12 +177,16 @@ class PersistentChatSession:
                 self._read_until_prompt_locked()
             return {"ok": True}
 
+    def stop(self):
+        with self.lock:
+            self._close_locked()
+
 
 SESSION = PersistentChatSession()
 CLI_LOCK = threading.Lock()
 
 
-def run_cli(args, timeout=120):
+def run_cli(args, timeout=180):
     with CLI_LOCK:
         proc = subprocess.run(
             [str(EXE)] + args,
@@ -159,23 +206,28 @@ def run_cli(args, timeout=120):
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        path = urlsplit(self.path).path
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
         if path == "/":
             self.respond(200, "text/html; charset=utf-8", (ROOT / "demo.html").read_bytes())
         elif path == "/api/status":
+            models = discover_models()
             info = {
                 "exe_exists": EXE.exists(),
-                "has_lora": DEFAULT_LORA.exists(),
-                "has_mem": DEFAULT_MEM.exists(),
+                "models": models,
                 "session_active": SESSION.proc is not None and SESSION.proc.poll() is None,
                 "session_config": SESSION.config,
             }
             self.respond_json(200, info)
         elif path == "/api/mem/list":
-            if not DEFAULT_MEM.exists():
-                self.respond_json(200, {"entries": [], "raw": "Memory bank not created yet."})
+            model_id = qs.get("model", ["smollm2"])[0]
+            model = resolve_model(model_id)
+            mpath = mem_path_for(model["id"])
+            if not mpath.exists():
+                self.respond_json(200, {"entries": [], "raw": f"No memory bank entries yet for {model['label']}."})
                 return
-            res = run_cli(["mem", "list", "--bank", str(DEFAULT_MEM)])
+            res = run_cli(["mem", "list", "--model", model["path"], "--bank", str(mpath)])
             entries = []
             for line in res["stdout"].splitlines():
                 m = re.match(r"^\s*#(\d+)\s+\[([^\]]+)\]\s+(.*)$", line)
@@ -195,38 +247,52 @@ class Handler(BaseHTTPRequestHandler):
                 if not prompt:
                     self.respond_json(400, {"error": "Empty prompt"})
                     return
+                model = resolve_model(body.get("model", ""))
                 cfg = {
+                    "model": model["id"],
                     "backend": body.get("backend", "hybrid"),
                     "quant": body.get("quant", "q4"),
                     "tokens": int(body.get("tokens", 128)),
                     "temp": float(body.get("temp", 0.0)),
-                    "use_lora": bool(body.get("use_lora", False)),
+                    "use_lora": bool(body.get("use_lora", False)) and model["has_lora"],
                     "use_mem": bool(body.get("use_mem", False)),
                 }
                 self.respond_json(200, SESSION.send(prompt, cfg))
             elif path == "/api/chat/reset":
                 self.respond_json(200, SESSION.reset())
             elif path == "/api/mem/add":
+                model = resolve_model(body.get("model", ""))
+                mpath = mem_path_for(model["id"])
                 text = str(body.get("text", "")).strip()
                 tag = str(body.get("tag", "note")).strip() or "note"
                 if not text:
                     self.respond_json(400, {"error": "Empty text"})
                     return
-                res = run_cli(["mem", "add", "--bank", str(DEFAULT_MEM), "--tag", tag, text])
+                SESSION.stop()
+                res = run_cli(["mem", "add", "--model", model["path"], "--bank", str(mpath), "--tag", tag, text])
                 self.respond_json(200, res)
             elif path == "/api/mem/query":
+                model = resolve_model(body.get("model", ""))
+                mpath = mem_path_for(model["id"])
                 q = str(body.get("query", "")).strip()
                 top = int(body.get("top", 4))
                 if not q:
                     self.respond_json(400, {"error": "Empty query"})
                     return
-                res = run_cli(["mem", "query", "--bank", str(DEFAULT_MEM), "--top", str(top), q])
+                if not mpath.exists():
+                    self.respond_json(200, {"stdout": f"Memory bank for {model['label']} is empty. Add an entry first.", "stderr": ""})
+                    return
+                res = run_cli(["mem", "query", "--model", model["path"], "--bank", str(mpath), "--top", str(top), q])
                 self.respond_json(200, res)
             elif path == "/api/verify":
-                res = run_cli(["verify"], timeout=120)
+                model = resolve_model(body.get("model", ""))
+                SESSION.stop()
+                res = run_cli(["verify", "--model", model["path"]], timeout=180)
                 self.respond_json(200, res)
             elif path == "/api/bench":
-                res = run_cli(["bench", "--steps", "48", "--repeats", "3"], timeout=180)
+                model = resolve_model(body.get("model", ""))
+                SESSION.stop()
+                res = run_cli(["bench", "--model", model["path"], "--steps", "48", "--repeats", "3"], timeout=240)
                 self.respond_json(200, res)
             else:
                 self.respond_json(404, {"error": "Not found"})

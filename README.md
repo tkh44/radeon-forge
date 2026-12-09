@@ -2,7 +2,7 @@
 
 A zero-Python, native C++20 hybrid RDNA 4 (`gfx1201`) LLM inference engine, 24-layer Multi-Layer LoRA trainer, and GPU-native hybrid memory bank built for the **AMD Radeon RX 9070 XT** (16 GB GDDR6, 640 GB/s).
 
-Loads pretrained SmolLM2-1.7B-Instruct weights directly from `safetensors` with zero ML frameworks at runtime — no PyTorch, llama.cpp, ONNX Runtime, ROCm, or Python.
+Loads pretrained **Llama / SmolLM2**, **Qwen2.5** (multi-shard + QKV biases), and **Qwen3** (`q_dim != dim` + per-head QK-norm) weights directly from `safetensors` with zero ML frameworks at runtime — no PyTorch, llama.cpp, ONNX Runtime, ROCm, or Python.
 
 > Using Windows or WSL2? See [docs/windows.md](docs/windows.md) for PowerShell and WSL2 interop instructions.
 > Want to adapt this approach to NVIDIA or another GPU? See [docs/prompt.md](docs/prompt.md) for the design goals, cross-GPU mapping, and reusable prompt template.
@@ -101,13 +101,13 @@ clang++ -std=c++20 -O3 -Isrc src/main.cpp -ldl -lpthread -o build/radeon-forge
 
 ## Measured RX 9070 XT Results
 
-| Metric | Baseline (OpenCL FP16 + Python) | Radeon Forge (Vulkan WMMA + `gfx1201` ASM + C++20) | Gain |
-| :--- | :---: | :---: | :---: |
-| **Prefill (512 tokens)** | ~144 tok/s (~3,550 ms) | **3,449.8 tok/s (148.4 ms)** | **24.0× faster** |
-| **Prefill (128 tokens)** | ~144 tok/s (~889 ms) | **2,894.4 tok/s (44.2 ms)** | **20.1× faster** |
-| **Prefill (36 tokens)** | ~144 tok/s (~250 ms) | **890.6 tok/s (40.4 ms)** | **6.2× faster** |
-| **Decode (SmolLM2-1.7B)** | 140.0–143.1 tok/s (FP16) | **251.8 tok/s (`gfx1201` ASM Q4_0)** | **1.80× faster** |
-| **Raw `matvec` bandwidth (49152×2048)** | ~480 GB/s (FP16) | **506.4 GB/s (FP16 ASM) / 578.5 GB/s (Q4_0 ASM)** | **90.4% peak GDDR6** |
-| **Model load time** | 6.0–8.5 s | **2.4–3.7 s** | **~2× faster** |
-| **Watch-log adaptation (val PPL)** | 22.525 → 6.123 (output-head only) | **22.534 → 1.919 (9.04M 24-layer LoRA)** | **3.19× lower PPL** |
-| **GPU Memory Bank scoring** | — | **0.07–0.12 ms on GPU** | **Native hybrid read/write** |
+| Model | Params / Layers | WMMA Prefill (512 tok) | `gfx1201` Q4_0 ASM Decode | `gfx1201` FP16 ASM Decode |
+| :--- | :---: | :---: | :---: | :---: |
+| **SmolLM2-1.7B-Instruct** | 1.71B / 24L | **3,449.8 tok/s** (148.4 ms) | **251.8 tok/s** | 141.0 tok/s |
+| **Qwen2.5-3B-Instruct** | 3.09B / 36L | **2,367.9 tok/s** (216.2 ms) | **168.4 tok/s** | 84.4 tok/s |
+| **Qwen3-4B-Instruct-2507** | 4.02B / 36L | **1,659.9 tok/s** (308.4 ms) | **152.6 tok/s** | 65.5 tok/s |
+
+Additional verified highlights:
+- **Raw `matvec` bandwidth (49152×2048):** **578.5 GB/s** (`Q4_0` ASM, **90.4%** of RX 9070 XT peak GDDR6) / **506.4 GB/s** (`FP16` ASM).
+- **24-layer Multi-Layer LoRA (SmolLM2 watch-log):** Held-out validation PPL dropped from **22.534 → 1.919** (9.04M params trained in 30s on WMMA cores), merged into weights at zero decode overhead.
+- **GPU Memory Bank scoring:** **0.07–0.12 ms** on GPU (dense residual + corpus-adaptive BM25/bigrams + 1-hop graph).

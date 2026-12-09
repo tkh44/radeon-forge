@@ -1,0 +1,19 @@
+#version 460
+
+// Batched row-wise bias addition: dst[t * dim + d] += bias[d]
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) buffer DstBuf { float data[]; } dstBuf;
+layout(set = 0, binding = 1) readonly buffer BiasBuf { float data[]; } biasBuf;
+
+layout(push_constant) uniform PC {
+    uint seq_len;
+    uint dim;
+} pc;
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.seq_len * pc.dim;
+    if (idx >= total) return;
+    dstBuf.data[idx] += biasBuf.data[idx % pc.dim];
+}

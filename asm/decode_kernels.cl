@@ -34,12 +34,36 @@ __kernel void rmsnorm_fp16(__global float *out, __global const float *in,
     }
 }
 
+// Per-head RMSNorm in-place for Qwen3 q_norm / k_norm (1 WG of 64 lanes per head)
+__kernel void head_rmsnorm_fp16(__global float *buf, int base_offset,
+                                __global const half *w, int head_dim, float eps) {
+    const int head = get_group_id(0);
+    const int lane = get_local_id(0);
+    const int off = base_offset + head * head_dim;
+    __local float scratch[64];
+    float sum = 0.0f;
+    for (int d = lane; d < head_dim; d += 64) {
+        float v = buf[off + d];
+        sum = fma(v, v, sum);
+    }
+    scratch[lane] = sum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = 32; s > 0; s >>= 1) {
+        if (lane < s) scratch[lane] += scratch[lane + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    const float inv_rms = rsqrt(scratch[0] / (float)head_dim + eps);
+    for (int d = lane; d < head_dim; d += 64) {
+        buf[off + d] = vload_half(d, w) * (buf[off + d] * inv_rms);
+    }
+}
+
 // Adjacent-pair RoPE (works on pre-paired HF split-half Q/K rows) + FP16 KV cache write!
 // Storing KV cache in FP16 cuts KV bandwidth in half at long context.
 __kernel void rope_and_cache_f16(__global float *qkv, __global half *k_cache, __global half *v_cache,
-                                 int dim, int kv_dim, int head_dim, int layer, int pos, int seq_len, float theta) {
+                                 int q_dim, int kv_dim, int head_dim, int layer, int pos, int seq_len, float theta) {
     const int i = get_global_id(0) * 2;
-    if (i >= dim) return;
+    if (i >= q_dim) return;
     const size_t off = ((size_t)layer * seq_len + pos) * kv_dim;
     const float angle = (float)pos * pow(theta, -(float)(i % head_dim) / (float)head_dim);
     float c;
@@ -49,12 +73,12 @@ __kernel void rope_and_cache_f16(__global float *qkv, __global half *k_cache, __
     qkv[i]     = q0 * c - q1 * s;
     qkv[i + 1] = q0 * s + q1 * c;
     if (i < kv_dim) {
-        const float k0 = qkv[dim + i];
-        const float k1 = qkv[dim + i + 1];
+        const float k0 = qkv[q_dim + i];
+        const float k1 = qkv[q_dim + i + 1];
         vstore_half(k0 * c - k1 * s, off + i,     k_cache);
         vstore_half(k0 * s + k1 * c, off + i + 1, k_cache);
-        vstore_half(qkv[dim + kv_dim + i],     off + i,     v_cache);
-        vstore_half(qkv[dim + kv_dim + i + 1], off + i + 1, v_cache);
+        vstore_half(qkv[q_dim + kv_dim + i],     off + i,     v_cache);
+        vstore_half(qkv[q_dim + kv_dim + i + 1], off + i + 1, v_cache);
     }
 }
 
@@ -126,6 +150,11 @@ __kernel void attention_fused_f16(__global float *out, __global const float *qkv
 __kernel void add_residual(__global float *x, __global const float *upd, int n) {
     const int i = get_global_id(0);
     if (i < n) x[i] += upd[i];
+}
+
+__kernel void add_bias(__global float *y, __global const float *b, int n) {
+    const int i = get_global_id(0);
+    if (i < n) y[i] += b[i];
 }
 
 __kernel void swiglu(__global float *gate_up, int hidden_dim) {

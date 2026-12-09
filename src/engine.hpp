@@ -128,13 +128,17 @@ public:
 
     // ---- Vulkan Pipelines ----
     VkPipe p_wmma_nt{}, p_wmma_nn{}, p_wmma_tn{};
-    VkPipe p_embed{}, p_rmsnorm{}, p_rope_kv{}, p_attn{}, p_swiglu{}, p_add{}, p_lora_gemm{};
+    VkPipe p_embed{}, p_rmsnorm{}, p_head_rms{}, p_rope_kv{}, p_attn{}, p_swiglu{}, p_add{}, p_add_bias{}, p_lora_gemm{};
 
     // ---- Vulkan Weights (FP16 for WMMA prefill & LoRA training) ----
     struct VkLayerW {
         VkBuf w_q{}, w_k{}, w_v{}, w_o{}, w_gate{}, w_up{}, w_down{};
+        VkBuf b_q{}, b_k{}, b_v{};
+        VkBuf q_norm{}, k_norm{};
     };
-    VkBuf vk_embed{}, vk_rms_att{}, vk_rms_ffn{}, vk_rms_final{};
+    bool has_qkv_bias = false;
+    bool has_qk_norm = false;
+    VkBuf vk_embed{}, vk_lm_head{}, vk_rms_att{}, vk_rms_ffn{}, vk_rms_final{};
     std::vector<VkLayerW> vk_layers;
     VkBuf vk_k_cache{}, vk_v_cache{};
 
@@ -149,9 +153,11 @@ public:
     cl_kernel k_matvec_q4_asm = nullptr;
     cl_kernel k_embed = nullptr;
     cl_kernel k_rmsnorm = nullptr;
+    cl_kernel k_head_rms = nullptr;
     cl_kernel k_rope_cache = nullptr;
     cl_kernel k_attn_fused = nullptr;
     cl_kernel k_add_res = nullptr;
+    cl_kernel k_add_bias = nullptr;
     cl_kernel k_swiglu = nullptr;
     cl_kernel k_lora_down = nullptr;
     cl_kernel k_lora_up = nullptr;
@@ -165,6 +171,8 @@ public:
     };
     struct ClLayerW {
         ClWeight qkv, out, gate_up, down;
+        cl_mem qkv_bias = nullptr;
+        cl_mem q_norm = nullptr, k_norm = nullptr;
     };
     cl_mem cl_embed_f16 = nullptr;
     ClWeight cl_lm_head{};
@@ -201,6 +209,8 @@ public:
         SafeTensorsModel st(model_dir);
         cfg = st.cfg;
         if (max_seq > cfg.max_pos) max_seq = cfg.max_pos;
+        has_qkv_bias = st.has_tensor("model.layers.0.self_attn.q_proj.bias");
+        has_qk_norm  = st.has_tensor("model.layers.0.self_attn.q_norm.weight");
         last_hidden_vec.resize(cfg.dim, 0.0f);
         if (merged_lora) {
             lora_rank = merged_lora->rank;
@@ -229,19 +239,23 @@ public:
         clear_lora();
         if (vk) {
             auto free_b = [&](VkBuf& b) { vk->destroy_buffer(b); };
-            free_b(vk_embed); free_b(vk_rms_att); free_b(vk_rms_ffn); free_b(vk_rms_final);
+            if (vk_lm_head.buffer == vk_embed.buffer) vk_lm_head = {};
+            free_b(vk_embed); free_b(vk_lm_head);
+            free_b(vk_rms_att); free_b(vk_rms_ffn); free_b(vk_rms_final);
             for (auto& l : vk_layers) {
                 free_b(l.w_q); free_b(l.w_k); free_b(l.w_v); free_b(l.w_o);
                 free_b(l.w_gate); free_b(l.w_up); free_b(l.w_down);
+                free_b(l.b_q); free_b(l.b_k); free_b(l.b_v);
+                free_b(l.q_norm); free_b(l.k_norm);
             }
             free_b(vk_k_cache); free_b(vk_v_cache);
             free_b(vk_toks); free_b(vk_x); free_b(vk_norm); free_b(vk_q); free_b(vk_k); free_b(vk_v);
             free_b(vk_attn_out); free_b(vk_upd); free_b(vk_gate); free_b(vk_up); free_b(vk_ffn_act);
             free_b(vk_logits); free_b(vk_rms_tmp); free_b(vk_prob_dummy); free_b(vk_lora_tmp);
             vk->destroy_pipeline(p_wmma_nt); vk->destroy_pipeline(p_wmma_nn); vk->destroy_pipeline(p_wmma_tn);
-            vk->destroy_pipeline(p_embed); vk->destroy_pipeline(p_rmsnorm); vk->destroy_pipeline(p_rope_kv);
+            vk->destroy_pipeline(p_embed); vk->destroy_pipeline(p_rmsnorm); vk->destroy_pipeline(p_head_rms); vk->destroy_pipeline(p_rope_kv);
             vk->destroy_pipeline(p_attn); vk->destroy_pipeline(p_swiglu); vk->destroy_pipeline(p_add);
-            vk->destroy_pipeline(p_lora_gemm);
+            vk->destroy_pipeline(p_add_bias); vk->destroy_pipeline(p_lora_gemm);
         }
         if (cl) {
             auto rel = [&](cl_mem& m) { if (m) { cl->fnReleaseMemObject(m); m = nullptr; } };
@@ -250,12 +264,12 @@ public:
             rel(cl_embed_f16);
             relw(cl_lm_head);
             rel(cl_rms_att); rel(cl_rms_ffn); rel(cl_rms_final);
-            for (auto& l : cl_layers) { relw(l.qkv); relw(l.out); relw(l.gate_up); relw(l.down); }
+            for (auto& l : cl_layers) { relw(l.qkv); relw(l.out); relw(l.gate_up); relw(l.down); rel(l.qkv_bias); rel(l.q_norm); rel(l.k_norm); }
             rel(cl_x); rel(cl_hidden); rel(cl_qkv); rel(cl_attn); rel(cl_upd); rel(cl_gate_up);
             rel(cl_scores); rel(cl_k_cache); rel(cl_v_cache); rel(cl_logits); rel(cl_argmax_out); rel(cl_lora_tmp);
             auto relk = [&](cl_kernel& k) { if (k) { cl->fnReleaseKernel(k); k = nullptr; } };
-            relk(k_matvec_fp16_asm); relk(k_matvec_q4_asm); relk(k_embed); relk(k_rmsnorm);
-            relk(k_rope_cache); relk(k_attn_fused); relk(k_add_res); relk(k_swiglu);
+            relk(k_matvec_fp16_asm); relk(k_matvec_q4_asm); relk(k_embed); relk(k_rmsnorm); relk(k_head_rms);
+            relk(k_rope_cache); relk(k_attn_fused); relk(k_add_res); relk(k_add_bias); relk(k_swiglu);
             relk(k_lora_down); relk(k_lora_up); relk(k_argmax);
             if (cl_asm_prog) cl->fnReleaseProgram(cl_asm_prog);
             if (cl_sup_prog) cl->fnReleaseProgram(cl_sup_prog);
@@ -380,13 +394,43 @@ public:
                 vk->cmd_dispatch(p_rmsnorm, ds, &pc, S);
                 vk->cmd_barrier();
             }
-            // Q, K, V projections via WMMA + LoRA
-            wmma_nt(vk_norm, vk_layers[l].w_q, vk_q, S, cfg.dim, cfg.dim);
-            apply_lora_vk(l, 0, vk_norm, vk_q, S, cfg.dim, cfg.dim);
+            // Q, K, V projections via WMMA + optional QKV bias (Qwen2) + LoRA
+            wmma_nt(vk_norm, vk_layers[l].w_q, vk_q, S, cfg.q_dim, cfg.dim);
+            if (has_qkv_bias) {
+                struct PC { uint32_t seq, dim; } pc{S, cfg.q_dim};
+                auto ds = vk->make_set(p_add_bias, {vk_q.buffer, vk_layers[l].b_q.buffer});
+                vk->cmd_dispatch(p_add_bias, ds, &pc, (S * cfg.q_dim + 255) / 256);
+                vk->cmd_barrier();
+            }
+            apply_lora_vk(l, 0, vk_norm, vk_q, S, cfg.q_dim, cfg.dim);
             wmma_nt(vk_norm, vk_layers[l].w_k, vk_k, S, cfg.kv_dim, cfg.dim);
+            if (has_qkv_bias) {
+                struct PC { uint32_t seq, dim; } pc{S, cfg.kv_dim};
+                auto ds = vk->make_set(p_add_bias, {vk_k.buffer, vk_layers[l].b_k.buffer});
+                vk->cmd_dispatch(p_add_bias, ds, &pc, (S * cfg.kv_dim + 255) / 256);
+                vk->cmd_barrier();
+            }
             apply_lora_vk(l, 1, vk_norm, vk_k, S, cfg.kv_dim, cfg.dim);
             wmma_nt(vk_norm, vk_layers[l].w_v, vk_v, S, cfg.kv_dim, cfg.dim);
+            if (has_qkv_bias) {
+                struct PC { uint32_t seq, dim; } pc{S, cfg.kv_dim};
+                auto ds = vk->make_set(p_add_bias, {vk_v.buffer, vk_layers[l].b_v.buffer});
+                vk->cmd_dispatch(p_add_bias, ds, &pc, (S * cfg.kv_dim + 255) / 256);
+                vk->cmd_barrier();
+            }
             apply_lora_vk(l, 2, vk_norm, vk_v, S, cfg.kv_dim, cfg.dim);
+
+            // Optional Qwen3 per-head Q/K RMSNorm before RoPE
+            if (has_qk_norm) {
+                struct PC { uint32_t seq, heads, hd; float eps; };
+                PC pc_q{S, cfg.n_heads, cfg.head_dim, cfg.rms_eps};
+                auto dsq = vk->make_set(p_head_rms, {vk_q.buffer, vk_layers[l].q_norm.buffer});
+                vk->cmd_dispatch(p_head_rms, dsq, &pc_q, S * cfg.n_heads);
+                PC pc_k{S, cfg.n_kv_heads, cfg.head_dim, cfg.rms_eps};
+                auto dsk = vk->make_set(p_head_rms, {vk_k.buffer, vk_layers[l].k_norm.buffer});
+                vk->cmd_dispatch(p_head_rms, dsk, &pc_k, S * cfg.n_kv_heads);
+                vk->cmd_barrier();
+            }
 
             // Split-half RoPE + write persistent FP16 KV cache
             {
@@ -394,9 +438,9 @@ public:
                     uint32_t seq, pos_off, dim, kv_dim, head_dim, layer, max_s;
                     float theta, dir;
                     uint32_t write_c;
-                } pc{S, start_pos, cfg.dim, cfg.kv_dim, cfg.head_dim, l, max_seq, cfg.rope_theta, 1.0f, write_cache ? 1u : 0u};
+                } pc{S, start_pos, cfg.q_dim, cfg.kv_dim, cfg.head_dim, l, max_seq, cfg.rope_theta, 1.0f, write_cache ? 1u : 0u};
                 auto ds = vk->make_set(p_rope_kv, {vk_q.buffer, vk_k.buffer, vk_v.buffer, vk_k_cache.buffer, vk_v_cache.buffer});
-                vk->cmd_dispatch(p_rope_kv, ds, &pc, (S * (cfg.dim / 2) + 127) / 128);
+                vk->cmd_dispatch(p_rope_kv, ds, &pc, (S * (cfg.q_dim / 2) + 127) / 128);
                 vk->cmd_barrier();
             }
 
@@ -404,15 +448,15 @@ public:
             {
                 struct PC {
                     uint32_t seq, pos_off, dim, kv_dim, head_dim, kv_rep, layer, max_s, use_c, save_p;
-                } pc{S, start_pos, cfg.dim, cfg.kv_dim, cfg.head_dim, kv_rep, l, max_seq, write_cache ? 1u : 0u, 0u};
+                } pc{S, start_pos, cfg.q_dim, cfg.kv_dim, cfg.head_dim, kv_rep, l, max_seq, write_cache ? 1u : 0u, 0u};
                 auto ds = vk->make_set(p_attn, {vk_q.buffer, vk_k.buffer, vk_v.buffer, vk_k_cache.buffer, vk_v_cache.buffer, vk_attn_out.buffer, vk_prob_dummy.buffer});
                 vk->cmd_dispatch(p_attn, ds, &pc, S, cfg.n_heads, 1);
                 vk->cmd_barrier();
             }
 
             // Output projection + residual add
-            wmma_nt(vk_attn_out, vk_layers[l].w_o, vk_upd, S, cfg.dim, cfg.dim);
-            apply_lora_vk(l, 3, vk_attn_out, vk_upd, S, cfg.dim, cfg.dim);
+            wmma_nt(vk_attn_out, vk_layers[l].w_o, vk_upd, S, cfg.dim, cfg.q_dim);
+            apply_lora_vk(l, 3, vk_attn_out, vk_upd, S, cfg.dim, cfg.q_dim);
             {
                 struct PC { uint32_t count; } pc{S * cfg.dim};
                 auto ds = vk->make_set(p_add, {vk_x.buffer, vk_upd.buffer});
@@ -463,13 +507,13 @@ public:
 
         // 4. Classifier logits (either all S positions for parity verification, or only final token for chat!)
         if (compute_all_logits) {
-            wmma_nt(vk_norm, vk_embed, vk_logits, S, cfg.vocab_size, cfg.dim);
+            wmma_nt(vk_norm, vk_lm_head, vk_logits, S, cfg.vocab_size, cfg.dim);
         } else {
             // Copy last token's hidden state to vk_upd[0..dim] and compute 1-row logits via WMMA
             VkBufferCopy copy{VkDeviceSize(S - 1) * cfg.dim * 4, 0, VkDeviceSize(cfg.dim) * 4};
             vk->pfnCmdCopyBuffer(vk->cmd, vk_norm.buffer, vk_upd.buffer, 1, &copy);
             vk->cmd_barrier();
-            wmma_nt(vk_upd, vk_embed, vk_logits, 1, cfg.vocab_size, cfg.dim);
+            wmma_nt(vk_upd, vk_lm_head, vk_logits, 1, cfg.vocab_size, cfg.dim);
         }
         vk->submit_and_wait();
 
@@ -514,7 +558,7 @@ public:
     int32_t decode_step_asm(int32_t token, uint32_t pos, std::vector<float>* out_logits = nullptr,
                             bool compute_logits = true) {
         if (!cl) throw std::runtime_error("OpenCL ASM backend not initialized");
-        cl_int dim = int(cfg.dim), hdim = int(cfg.hidden_dim), kv_dim = int(cfg.kv_dim);
+        cl_int dim = int(cfg.dim), q_dim = int(cfg.q_dim), hdim = int(cfg.hidden_dim), kv_dim = int(cfg.kv_dim);
         cl_int head_dim = int(cfg.head_dim), kv_rep = int(cfg.n_heads / cfg.n_kv_heads);
         cl_int seq_len = int(max_seq), count = int(pos + 1), tok = token, zero = 0;
 
@@ -576,25 +620,49 @@ public:
             cl->set_arg(k_rmsnorm, 5, cfg.rms_eps);
             cl->dispatch_1d(k_rmsnorm, 128, 128);
 
-            // Fused QKV matvec + optional LoRA (q=0, k=1, v=2)
+            // Fused QKV matvec + optional QKV bias (Qwen2) + optional LoRA (q=0, k=1, v=2)
             matvec(cl_qkv, cl_layers[l].qkv, cl_hidden);
-            apply_lora_cl(l, 0, cl_hidden, cl_qkv, dim, dim, 0);
-            apply_lora_cl(l, 1, cl_hidden, cl_qkv, dim, kv_dim, dim);
-            apply_lora_cl(l, 2, cl_hidden, cl_qkv, dim, kv_dim, dim + kv_dim);
+            if (has_qkv_bias) {
+                cl_int qkv_dim = q_dim + 2 * kv_dim;
+                cl->set_arg(k_add_bias, 0, cl_qkv);
+                cl->set_arg(k_add_bias, 1, cl_layers[l].qkv_bias);
+                cl->set_arg(k_add_bias, 2, qkv_dim);
+                cl->dispatch_1d(k_add_bias, size_t(qkv_dim));
+            }
+            apply_lora_cl(l, 0, cl_hidden, cl_qkv, dim, q_dim, 0);
+            apply_lora_cl(l, 1, cl_hidden, cl_qkv, dim, kv_dim, q_dim);
+            apply_lora_cl(l, 2, cl_hidden, cl_qkv, dim, kv_dim, q_dim + kv_dim);
+
+            // Optional Qwen3 per-head Q/K RMSNorm before RoPE
+            if (has_qk_norm) {
+                cl->set_arg(k_head_rms, 0, cl_qkv);
+                cl->set_arg(k_head_rms, 1, zero);
+                cl->set_arg(k_head_rms, 2, cl_layers[l].q_norm);
+                cl->set_arg(k_head_rms, 3, head_dim);
+                cl->set_arg(k_head_rms, 4, cfg.rms_eps);
+                cl->dispatch_1d(k_head_rms, size_t(cfg.n_heads) * 64, 64);
+
+                cl->set_arg(k_head_rms, 0, cl_qkv);
+                cl->set_arg(k_head_rms, 1, q_dim);
+                cl->set_arg(k_head_rms, 2, cl_layers[l].k_norm);
+                cl->set_arg(k_head_rms, 3, head_dim);
+                cl->set_arg(k_head_rms, 4, cfg.rms_eps);
+                cl->dispatch_1d(k_head_rms, size_t(cfg.n_kv_heads) * 64, 64);
+            }
 
             // RoPE + FP16 KV Cache
             cl_int pos_i = int(pos);
             cl->set_arg(k_rope_cache, 0, cl_qkv);
             cl->set_arg(k_rope_cache, 1, cl_k_cache);
             cl->set_arg(k_rope_cache, 2, cl_v_cache);
-            cl->set_arg(k_rope_cache, 3, dim);
+            cl->set_arg(k_rope_cache, 3, q_dim);
             cl->set_arg(k_rope_cache, 4, kv_dim);
             cl->set_arg(k_rope_cache, 5, head_dim);
             cl->set_arg(k_rope_cache, 6, l_i);
             cl->set_arg(k_rope_cache, 7, pos_i);
             cl->set_arg(k_rope_cache, 8, seq_len);
             cl->set_arg(k_rope_cache, 9, cfg.rope_theta);
-            cl->dispatch_1d(k_rope_cache, cfg.dim / 2);
+            cl->dispatch_1d(k_rope_cache, cfg.q_dim / 2);
 
             // Fused single-launch multi-head attention
             cl->set_arg(k_attn_fused, 0, cl_attn);
@@ -612,7 +680,7 @@ public:
 
             // O projection + LoRA + residual
             matvec(cl_upd, cl_layers[l].out, cl_attn);
-            apply_lora_cl(l, 3, cl_attn, cl_upd, dim, dim, 0);
+            apply_lora_cl(l, 3, cl_attn, cl_upd, q_dim, dim, 0);
             cl->set_arg(k_add_res, 0, cl_x);
             cl->set_arg(k_add_res, 1, cl_upd);
             cl->set_arg(k_add_res, 2, dim);
@@ -829,10 +897,12 @@ private:
         p_wmma_tn   = vk->create_pipeline(b / "wmma_gemm_tn.spv", 3, 20, 32);
         p_embed     = vk->create_pipeline(b / "embed_batched.spv", 3, 8);
         p_rmsnorm   = vk->create_pipeline(b / "rmsnorm_batched.spv", 4, 16);
+        p_head_rms  = vk->create_pipeline(b / "head_rmsnorm_batched.spv", 2, 16);
         p_rope_kv   = vk->create_pipeline(b / "rope_kv_batched.spv", 5, 40);
         p_attn      = vk->create_pipeline(b / "attn_batched.spv", 7, 40);
         p_swiglu    = vk->create_pipeline(b / "swiglu_batched.spv", 3, 4);
         p_add       = vk->create_pipeline(b / "add_batched.spv", 2, 4);
+        p_add_bias  = vk->create_pipeline(b / "add_bias_batched.spv", 2, 8);
         p_lora_gemm = vk->create_pipeline(b / "lora_small_gemm.spv", 3, 24);
     }
 
@@ -881,6 +951,12 @@ private:
         };
         vk_embed = up_bf16(st.bf16_ptr("model.embed_tokens.weight", size_t(cfg.vocab_size) * cfg.dim),
                            size_t(cfg.vocab_size) * cfg.dim);
+        if (cfg.tie_embeddings || !st.has_tensor("lm_head.weight")) {
+            vk_lm_head = vk_embed;
+        } else {
+            vk_lm_head = up_bf16(st.bf16_ptr("lm_head.weight", size_t(cfg.vocab_size) * cfg.dim),
+                                 size_t(cfg.vocab_size) * cfg.dim);
+        }
 
         std::vector<uint16_t> att_n(size_t(cfg.n_layers) * cfg.dim);
         std::vector<uint16_t> ffn_n(size_t(cfg.n_layers) * cfg.dim);
@@ -902,13 +978,30 @@ private:
                 auto merged = merge_bf16_lora(raw, rows, cols, merged_lora, l, p_idx);
                 return up_bf16(merged.data(), merged.size());
             };
-            vk_layers[l].w_q    = load_proj("self_attn.q_proj.weight", cfg.dim, cfg.dim, 0);
+            vk_layers[l].w_q    = load_proj("self_attn.q_proj.weight", cfg.q_dim, cfg.dim, 0);
             vk_layers[l].w_k    = load_proj("self_attn.k_proj.weight", cfg.kv_dim, cfg.dim, 1);
             vk_layers[l].w_v    = load_proj("self_attn.v_proj.weight", cfg.kv_dim, cfg.dim, 2);
-            vk_layers[l].w_o    = load_proj("self_attn.o_proj.weight", cfg.dim, cfg.dim, 3);
+            vk_layers[l].w_o    = load_proj("self_attn.o_proj.weight", cfg.dim, cfg.q_dim, 3);
             vk_layers[l].w_gate = load_proj("mlp.gate_proj.weight", cfg.hidden_dim, cfg.dim, 4);
             vk_layers[l].w_up   = load_proj("mlp.up_proj.weight", cfg.hidden_dim, cfg.dim, 5);
             vk_layers[l].w_down = load_proj("mlp.down_proj.weight", cfg.dim, cfg.hidden_dim, 6);
+            if (has_qkv_bias) {
+                auto up_bias = [&](const std::string& name, uint32_t n) -> VkBuf {
+                    const uint16_t* raw = st.bf16_ptr(pre + name, n);
+                    std::vector<float> f32(n);
+                    for (uint32_t i = 0; i < n; ++i) f32[i] = bf16_to_f32(raw[i]);
+                    VkBuf b = vk->create_buffer(n * 4);
+                    vk->upload(b, f32.data(), n * 4);
+                    return b;
+                };
+                vk_layers[l].b_q = up_bias("self_attn.q_proj.bias", cfg.q_dim);
+                vk_layers[l].b_k = up_bias("self_attn.k_proj.bias", cfg.kv_dim);
+                vk_layers[l].b_v = up_bias("self_attn.v_proj.bias", cfg.kv_dim);
+            }
+            if (has_qk_norm) {
+                vk_layers[l].q_norm = up_bf16(st.bf16_ptr(pre + "self_attn.q_norm.weight", cfg.head_dim), cfg.head_dim);
+                vk_layers[l].k_norm = up_bf16(st.bf16_ptr(pre + "self_attn.k_norm.weight", cfg.head_dim), cfg.head_dim);
+            }
         }
     }
 
@@ -919,10 +1012,10 @@ private:
         vk_toks = vk->create_buffer(size_t(max_seq) * 4);
         vk_x = vk->create_buffer(size_t(max_seq) * cfg.dim * 4);
         vk_norm = vk->create_buffer(size_t(max_seq) * cfg.dim * 4);
-        vk_q = vk->create_buffer(size_t(max_seq) * cfg.dim * 4);
+        vk_q = vk->create_buffer(size_t(max_seq) * cfg.q_dim * 4);
         vk_k = vk->create_buffer(size_t(max_seq) * cfg.kv_dim * 4);
         vk_v = vk->create_buffer(size_t(max_seq) * cfg.kv_dim * 4);
-        vk_attn_out = vk->create_buffer(size_t(max_seq) * cfg.dim * 4);
+        vk_attn_out = vk->create_buffer(size_t(max_seq) * cfg.q_dim * 4);
         vk_upd = vk->create_buffer(size_t(max_seq) * cfg.dim * 4);
         vk_gate = vk->create_buffer(size_t(max_seq) * cfg.hidden_dim * 4);
         vk_up = vk->create_buffer(size_t(max_seq) * cfg.hidden_dim * 4);
@@ -942,9 +1035,11 @@ private:
         cl_sup_prog = cl->build_source(root_dir / "asm" / "decode_kernels.cl", "-cl-std=CL1.2");
         k_embed      = cl->make_kernel(cl_sup_prog, "embed_fp16");
         k_rmsnorm    = cl->make_kernel(cl_sup_prog, "rmsnorm_fp16");
+        k_head_rms   = cl->make_kernel(cl_sup_prog, "head_rmsnorm_fp16");
         k_rope_cache = cl->make_kernel(cl_sup_prog, "rope_and_cache_f16");
         k_attn_fused = cl->make_kernel(cl_sup_prog, "attention_fused_f16");
         k_add_res    = cl->make_kernel(cl_sup_prog, "add_residual");
+        k_add_bias   = cl->make_kernel(cl_sup_prog, "add_bias");
         k_swiglu     = cl->make_kernel(cl_sup_prog, "swiglu");
         k_lora_down  = cl->make_kernel(cl_sup_prog, "lora_down");
         k_lora_up    = cl->make_kernel(cl_sup_prog, "lora_up_add");
@@ -977,12 +1072,15 @@ private:
             bf16_to_f16_vec(emb_bf16, f16.data(), f16.size());
             cl_embed_f16 = cl->alloc(f16.size() * 2, CL_MEM_READ_ONLY);
             cl->upload(cl_embed_f16, f16.data(), f16.size() * 2);
-            if (quant == QuantMode::FP16) {
+            const uint16_t* lm_bf16 = (cfg.tie_embeddings || !st.has_tensor("lm_head.weight"))
+                ? emb_bf16
+                : st.bf16_ptr("lm_head.weight", size_t(cfg.vocab_size) * cfg.dim);
+            if (quant == QuantMode::FP16 && lm_bf16 == emb_bf16) {
                 cl_lm_head.fp16 = cl_embed_f16;
                 cl_lm_head.rows = cfg.vocab_size;
                 cl_lm_head.cols = cfg.dim;
             } else {
-                cl_lm_head = upload_cl_weight(emb_bf16, cfg.vocab_size, cfg.dim);
+                cl_lm_head = upload_cl_weight(lm_bf16, cfg.vocab_size, cfg.dim);
             }
         }
 
@@ -1002,21 +1100,21 @@ private:
         cl_layers.resize(cfg.n_layers);
         for (uint32_t l = 0; l < cfg.n_layers; ++l) {
             std::string pre = "model.layers." + std::to_string(l) + ".";
-            auto q_m = merge_bf16_lora(st.bf16_ptr(pre + "self_attn.q_proj.weight", size_t(cfg.dim) * cfg.dim), cfg.dim, cfg.dim, merged_lora, l, 0);
+            auto q_m = merge_bf16_lora(st.bf16_ptr(pre + "self_attn.q_proj.weight", size_t(cfg.q_dim) * cfg.dim), cfg.q_dim, cfg.dim, merged_lora, l, 0);
             auto k_m = merge_bf16_lora(st.bf16_ptr(pre + "self_attn.k_proj.weight", size_t(cfg.kv_dim) * cfg.dim), cfg.kv_dim, cfg.dim, merged_lora, l, 1);
             auto v_m = merge_bf16_lora(st.bf16_ptr(pre + "self_attn.v_proj.weight", size_t(cfg.kv_dim) * cfg.dim), cfg.kv_dim, cfg.dim, merged_lora, l, 2);
             auto q_paired = pair_rope_rows(q_m.data(), cfg.n_heads, cfg.head_dim, cfg.dim);
             auto k_paired = pair_rope_rows(k_m.data(), cfg.n_kv_heads, cfg.head_dim, cfg.dim);
 
             std::vector<uint16_t> qkv;
-            qkv.reserve(size_t(cfg.dim + 2 * cfg.kv_dim) * cfg.dim);
+            qkv.reserve(size_t(cfg.q_dim + 2 * cfg.kv_dim) * cfg.dim);
             qkv.insert(qkv.end(), q_paired.begin(), q_paired.end());
             qkv.insert(qkv.end(), k_paired.begin(), k_paired.end());
             qkv.insert(qkv.end(), v_m.begin(), v_m.end());
-            cl_layers[l].qkv = upload_cl_weight(qkv.data(), cfg.dim + 2 * cfg.kv_dim, cfg.dim);
+            cl_layers[l].qkv = upload_cl_weight(qkv.data(), cfg.q_dim + 2 * cfg.kv_dim, cfg.dim);
 
-            auto o_m = merge_bf16_lora(st.bf16_ptr(pre + "self_attn.o_proj.weight", size_t(cfg.dim) * cfg.dim), cfg.dim, cfg.dim, merged_lora, l, 3);
-            cl_layers[l].out = upload_cl_weight(o_m.data(), cfg.dim, cfg.dim);
+            auto o_m = merge_bf16_lora(st.bf16_ptr(pre + "self_attn.o_proj.weight", size_t(cfg.dim) * cfg.q_dim), cfg.dim, cfg.q_dim, merged_lora, l, 3);
+            cl_layers[l].out = upload_cl_weight(o_m.data(), cfg.dim, cfg.q_dim);
 
             auto g_m = merge_bf16_lora(st.bf16_ptr(pre + "mlp.gate_proj.weight", size_t(cfg.hidden_dim) * cfg.dim), cfg.hidden_dim, cfg.dim, merged_lora, l, 4);
             auto u_m = merge_bf16_lora(st.bf16_ptr(pre + "mlp.up_proj.weight", size_t(cfg.hidden_dim) * cfg.dim), cfg.hidden_dim, cfg.dim, merged_lora, l, 5);
@@ -1028,14 +1126,40 @@ private:
 
             auto d_m = merge_bf16_lora(st.bf16_ptr(pre + "mlp.down_proj.weight", size_t(cfg.dim) * cfg.hidden_dim), cfg.dim, cfg.hidden_dim, merged_lora, l, 6);
             cl_layers[l].down = upload_cl_weight(d_m.data(), cfg.dim, cfg.hidden_dim);
+
+            if (has_qkv_bias) {
+                auto qb_p = pair_rope_rows(st.bf16_ptr(pre + "self_attn.q_proj.bias", cfg.q_dim), cfg.n_heads, cfg.head_dim, 1);
+                auto kb_p = pair_rope_rows(st.bf16_ptr(pre + "self_attn.k_proj.bias", cfg.kv_dim), cfg.n_kv_heads, cfg.head_dim, 1);
+                const uint16_t* vb = st.bf16_ptr(pre + "self_attn.v_proj.bias", cfg.kv_dim);
+                std::vector<float> qkv_b;
+                qkv_b.reserve(cfg.q_dim + 2 * cfg.kv_dim);
+                for (uint16_t x : qb_p) qkv_b.push_back(bf16_to_f32(x));
+                for (uint16_t x : kb_p) qkv_b.push_back(bf16_to_f32(x));
+                for (uint32_t i = 0; i < cfg.kv_dim; ++i) qkv_b.push_back(bf16_to_f32(vb[i]));
+                cl_layers[l].qkv_bias = cl->alloc(qkv_b.size() * 4, CL_MEM_READ_ONLY);
+                cl->upload(cl_layers[l].qkv_bias, qkv_b.data(), qkv_b.size() * 4);
+            }
+            if (has_qk_norm) {
+                auto up_norm_paired = [&](const std::string& name) {
+                    // Pair q_norm / k_norm weights to match adjacent-pair RoPE row permutation!
+                    auto paired = pair_rope_rows(st.bf16_ptr(pre + name, cfg.head_dim), 1, cfg.head_dim, 1);
+                    std::vector<uint16_t> f16(cfg.head_dim);
+                    bf16_to_f16_vec(paired.data(), f16.data(), cfg.head_dim);
+                    cl_mem m = cl->alloc(f16.size() * 2, CL_MEM_READ_ONLY);
+                    cl->upload(m, f16.data(), f16.size() * 2);
+                    return m;
+                };
+                cl_layers[l].q_norm = up_norm_paired("self_attn.q_norm.weight");
+                cl_layers[l].k_norm = up_norm_paired("self_attn.k_norm.weight");
+            }
         }
     }
 
     void alloc_cl_scratch() {
         cl_x          = cl->alloc(size_t(cfg.dim) * 4);
         cl_hidden     = cl->alloc(size_t(cfg.dim) * 4);
-        cl_qkv        = cl->alloc(size_t(cfg.dim + 2 * cfg.kv_dim) * 4);
-        cl_attn       = cl->alloc(size_t(cfg.dim) * 4);
+        cl_qkv        = cl->alloc(size_t(cfg.q_dim + 2 * cfg.kv_dim) * 4);
+        cl_attn       = cl->alloc(size_t(cfg.q_dim) * 4);
         cl_upd        = cl->alloc(size_t(cfg.dim) * 4);
         cl_gate_up    = cl->alloc(size_t(2 * cfg.hidden_dim) * 4);
         cl_scores     = cl->alloc(size_t(cfg.n_heads) * max_seq * 4);

@@ -193,13 +193,13 @@
 <header>
   <div class="brand">
     <h1>Radeon Forge <span class="badge">gfx1201 · RDNA 4</span></h1>
-    <div class="sub">Zero-Python C++20 · Vulkan 1.4 WMMA Prefill · Hand-Assembled gfx1201 Q4_0/FP16 ISA · 24-Layer LoRA · GPU Memory Bank</div>
+    <div class="sub">Zero-Python C++20 · Vulkan 1.4 WMMA Prefill · Hand-Assembled gfx1201 Q4_0/FP16 ISA · Multi-Layer LoRA · GPU Memory Bank</div>
   </div>
   <div class="stats-strip">
-    <div class="pill">WMMA Prefill <strong>3,449.8 tok/s</strong></div>
-    <div class="pill">Q4_0 ASM Decode <strong>251.8 tok/s</strong></div>
+    <div class="pill">SmolLM2-1.7B <strong>251.8 tok/s</strong></div>
+    <div class="pill">Qwen2.5-3B <strong>168.4 tok/s</strong></div>
+    <div class="pill">Qwen3-4B <strong>152.6 tok/s</strong></div>
     <div class="pill">Bandwidth <strong>578.5 GB/s</strong></div>
-    <div class="pill">24L LoRA Val PPL <strong>1.919</strong></div>
   </div>
 </header>
 
@@ -212,6 +212,9 @@
       </div>
     </div>
     <div class="controls">
+      <label>Model
+        <select id="modelSelect"></select>
+      </label>
       <label>Backend
         <select id="backend">
           <option value="hybrid" selected>Hybrid (WMMA + gfx1201 ASM)</option>
@@ -225,20 +228,21 @@
           <option value="fp16">FP16 (ASM)</option>
         </select>
       </label>
-      <label><input type="checkbox" id="useLora"> 24-Layer LoRA (merged)</label>
+      <label id="loraWrap"><input type="checkbox" id="useLora"> 24-Layer LoRA (merged)</label>
       <label><input type="checkbox" id="useMem" checked> GPU Memory Bank</label>
-      <label>Tokens <input type="number" id="tokens" value="96" min="16" max="512" style="width:68px"></label>
+      <label>Tokens <input type="number" id="tokens" value="128" min="16" max="512" style="width:68px"></label>
     </div>
     <div class="chat-log" id="chatLog">
-      <div class="msg bot">Ready on AMD Radeon RX 9070 XT. First message loads weights (~3.5s) and keeps the persistent FP16 KV cache hot in VRAM across turns.<div class="meta">Tip: try toggling "24-Layer LoRA" with the Watch Report preset, or "GPU Memory Bank" with the Harbor Callsign preset.</div></div>
+      <div class="msg bot">Ready on AMD Radeon RX 9070 XT. First message loads the selected model into VRAM and keeps the persistent FP16 KV cache hot across turns.<div class="meta">Switch between Qwen3-4B, Qwen2.5-3B, and SmolLM2-1.7B anytime above.</div></div>
     </div>
     <div class="presets">
+      <button class="chip" type="button" data-prompt="From this note return only valid JSON with owner and due as string fields. Note: Priya will deliver the cable on Thursday.">JSON Extraction</button>
+      <button class="chip" type="button" data-prompt="What is 237 times 46? Return only the integer.">237 × 46</button>
       <button class="chip" type="button" data-prompt="Using the memory context, what is the harbor pilot callsign and emergency radio channel?">Harbor Callsign (Memory Bank)</button>
-      <button class="chip" type="button" data-prompt="Record this watch report. The bow light failed. We replaced its bulb.">Watch Report (24L LoRA)</button>
-      <button class="chip" type="button" data-prompt="Explain in two sentences why RDNA 4 Wave32 register reductions beat LDS barriers.">RDNA 4 Architecture</button>
+      <button class="chip" type="button" data-prompt="Record this watch report. The bow light failed. We replaced its bulb.">Watch Report (SmolLM2 LoRA)</button>
     </div>
     <form class="composer" id="chatForm">
-      <input type="text" id="promptInput" placeholder="Ask SmolLM2-1.7B running natively on your RX 9070 XT..." autocomplete="off">
+      <input type="text" id="promptInput" placeholder="Ask the selected model running natively on your RX 9070 XT..." autocomplete="off">
       <button type="submit" id="sendBtn">Send</button>
     </form>
   </section>
@@ -256,7 +260,7 @@
           <button id="memAddBtn" type="button">Add</button>
         </div>
         <div class="row">
-          <input type="text" id="memQuery" placeholder="Query GPU memory bank (0.07 ms)...">
+          <input type="text" id="memQuery" placeholder="Query GPU memory bank (~0.1 ms)...">
           <button class="secondary" id="memQueryBtn" type="button">Query</button>
         </div>
         <div class="mem-list" id="memList">Loading entries...</div>
@@ -273,7 +277,7 @@
         </div>
       </div>
       <div class="diag-body">
-        <pre class="out" id="diagOut">Click "Run Verify" (24-layer parity + 10-probe LoRA grad check + Memory Bank) or "Run Bench" to execute live on your RX 9070 XT.</pre>
+        <pre class="out" id="diagOut">Click "Run Verify" (WMMA vs gfx1201 ASM parity + LoRA grad check + Memory Bank) or "Run Bench" for the selected model on your RX 9070 XT.</pre>
       </div>
     </section>
   </div>
@@ -281,6 +285,21 @@
 
 <script>
 const $ = id => document.getElementById(id);
+let availableModels = [];
+
+function currentModelObj() {
+  const id = $('modelSelect').value;
+  return availableModels.find(m => m.id === id) || availableModels[0] || {id: '', label: 'Model', has_lora: false};
+}
+
+function updateModelUI() {
+  const m = currentModelObj();
+  $('promptInput').placeholder = `Ask ${m.label} running natively on your RX 9070 XT...`;
+  $('useLora').disabled = !m.has_lora;
+  if (!m.has_lora) $('useLora').checked = false;
+  $('loraWrap').style.opacity = m.has_lora ? '1' : '0.45';
+  refreshMem();
+}
 
 function appendMsg(cls, text, meta = '') {
   const div = document.createElement('div');
@@ -307,15 +326,17 @@ async function postJson(url, body) {
 
 async function sendPrompt(text) {
   if (!text.trim()) return;
+  const m = currentModelObj();
   appendMsg('user', text);
   $('sendBtn').disabled = true;
   $('promptInput').value = '';
   try {
     const res = await postJson('/api/chat', {
+      model: m.id,
       prompt: text,
       backend: $('backend').value,
       quant: $('quant').value,
-      tokens: Number($('tokens').value || 96),
+      tokens: Number($('tokens').value || 128),
       use_lora: $('useLora').checked,
       use_mem: $('useMem').checked
     });
@@ -323,7 +344,7 @@ async function sendPrompt(text) {
       appendMsg('bot', 'Error: ' + res.error);
     } else {
       const s = res.stats || {};
-      const parts = [];
+      const parts = [m.label];
       if (res.mem_info) parts.push(res.mem_info);
       if (s.prefill_tokens !== undefined) {
         parts.push(`prefill ${s.prefill_tokens} tok @ ${s.prefill_tps} tok/s | decode ${s.decode_tokens} tok @ ${s.decode_tps} tok/s | kv=${s.kv_pos}`);
@@ -342,10 +363,19 @@ $('chatForm').addEventListener('submit', e => {
   sendPrompt($('promptInput').value);
 });
 
+$('modelSelect').addEventListener('change', updateModelUI);
+
 document.querySelectorAll('.chip').forEach(btn => {
   btn.addEventListener('click', () => {
     const p = btn.dataset.prompt;
-    if (p.includes('watch report')) $('useLora').checked = true;
+    if (p.includes('watch report')) {
+      const smol = availableModels.find(m => m.id === 'smollm2');
+      if (smol) {
+        $('modelSelect').value = 'smollm2';
+        updateModelUI();
+        if (smol.has_lora) $('useLora').checked = true;
+      }
+    }
     if (p.includes('memory context')) $('useMem').checked = true;
     sendPrompt(p);
   });
@@ -357,9 +387,10 @@ $('resetBtn').addEventListener('click', async () => {
 });
 
 async function refreshMem() {
-  const r = await fetch('/api/mem/list').then(x => x.json());
+  const m = currentModelObj();
+  const r = await fetch('/api/mem/list?model=' + encodeURIComponent(m.id)).then(x => x.json());
   if (!r.entries || !r.entries.length) {
-    $('memList').textContent = 'No entries yet.';
+    $('memList').textContent = r.raw || `No entries yet for ${m.label}.`;
     return;
   }
   $('memList').replaceChildren(...r.entries.map(e => {
@@ -379,7 +410,7 @@ $('memAddBtn').addEventListener('click', async () => {
   const text = $('memText').value.trim();
   if (!text) return;
   $('memAddBtn').disabled = true;
-  const r = await postJson('/api/mem/add', {tag: $('memTag').value.trim() || 'note', text});
+  const r = await postJson('/api/mem/add', {model: currentModelObj().id, tag: $('memTag').value.trim() || 'note', text});
   $('memText').value = '';
   $('memOut').hidden = false;
   $('memOut').textContent = (r.stdout || r.stderr || r.error || '').trim();
@@ -391,28 +422,42 @@ $('memQueryBtn').addEventListener('click', async () => {
   const q = $('memQuery').value.trim();
   if (!q) return;
   $('memQueryBtn').disabled = true;
-  const r = await postJson('/api/mem/query', {query: q, top: 3});
+  const r = await postJson('/api/mem/query', {model: currentModelObj().id, query: q, top: 3});
   $('memOut').hidden = false;
   $('memOut').textContent = (r.stdout || r.stderr || r.error || '').trim();
   $('memQueryBtn').disabled = false;
 });
 
 $('verifyBtn').addEventListener('click', async () => {
+  const m = currentModelObj();
   $('verifyBtn').disabled = true;
-  $('diagOut').textContent = 'Running 24-layer parity + LoRA gradient check + GPU Memory Bank verification...';
-  const r = await postJson('/api/verify', {});
+  $('diagOut').textContent = `Running verification suite for ${m.label} on RX 9070 XT...`;
+  const r = await postJson('/api/verify', {model: m.id});
   $('diagOut').textContent = (r.stdout || '') + (r.stderr || '');
   $('verifyBtn').disabled = false;
 });
 
 $('benchBtn').addEventListener('click', async () => {
+  const m = currentModelObj();
   $('benchBtn').disabled = true;
-  $('diagOut').textContent = 'Running RX 9070 XT WMMA prefill + gfx1201 ASM Q4_0/FP16 decode benchmark...';
-  const r = await postJson('/api/bench', {});
+  $('diagOut').textContent = `Running RX 9070 XT benchmark for ${m.label}...`;
+  const r = await postJson('/api/bench', {model: m.id});
   $('diagOut').textContent = (r.stdout || '') + (r.stderr || '');
   $('benchBtn').disabled = false;
 });
 
-refreshMem();
+async function init() {
+  const st = await fetch('/api/status').then(x => x.json());
+  availableModels = st.models || [];
+  $('modelSelect').replaceChildren(...availableModels.map(m => {
+    const opt = document.createElement('option');
+    opt.value = m.id;
+    opt.textContent = m.label;
+    return opt;
+  }));
+  updateModelUI();
+}
+
+init();
 </script>
 </html>

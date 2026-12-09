@@ -430,7 +430,9 @@ public:
 };
 
 struct ModelConfig {
+    std::string model_type = "llama";
     uint32_t dim = 0;
+    uint32_t q_dim = 0;
     uint32_t hidden_dim = 0;
     uint32_t n_layers = 0;
     uint32_t n_heads = 0;
@@ -445,6 +447,7 @@ struct ModelConfig {
 };
 
 struct TensorMeta {
+    uint32_t shard_idx = 0;
     std::string dtype;
     std::vector<uint64_t> shape;
     uint64_t start = 0;
@@ -455,18 +458,20 @@ class SafeTensorsModel {
 public:
     fs::path dir;
     ModelConfig cfg;
-    MMapFile mmap;
-    uint64_t data_offset = 0;
+    std::vector<std::unique_ptr<MMapFile>> shards;
+    std::vector<uint64_t> data_offsets;
     std::unordered_map<std::string, TensorMeta> tensors;
 
     explicit SafeTensorsModel(const fs::path& model_dir) : dir(model_dir) {
         Json cj = JsonParser::parse(read_file_text(model_dir / "config.json"));
+        if (cj.has("model_type")) cfg.model_type = cj.at("model_type").as_str();
         cfg.dim = uint32_t(cj.at("hidden_size").as_i64());
         cfg.hidden_dim = uint32_t(cj.at("intermediate_size").as_i64());
         cfg.n_layers = uint32_t(cj.at("num_hidden_layers").as_i64());
         cfg.n_heads = uint32_t(cj.at("num_attention_heads").as_i64());
         cfg.n_kv_heads = uint32_t(cj.at("num_key_value_heads").as_i64());
-        cfg.head_dim = cfg.dim / cfg.n_heads;
+        cfg.head_dim = cj.has("head_dim") ? uint32_t(cj.at("head_dim").as_i64()) : (cfg.dim / cfg.n_heads);
+        cfg.q_dim = cfg.n_heads * cfg.head_dim;
         cfg.kv_dim = cfg.head_dim * cfg.n_kv_heads;
         cfg.vocab_size = uint32_t(cj.at("vocab_size").as_i64());
         cfg.max_pos = uint32_t(cj.at("max_position_embeddings").as_i64());
@@ -474,30 +479,55 @@ public:
         cfg.rope_theta = float(cj.at("rope_theta").as_num());
         cfg.tie_embeddings = cj.has("tie_word_embeddings") ? cj.at("tie_word_embeddings").as_bool() : true;
 
-        mmap.open(model_dir / "model.safetensors");
-        if (mmap.size() < 8) throw std::runtime_error("Truncated safetensors");
-        uint64_t header_len = 0;
-        std::memcpy(&header_len, mmap.data(), 8);
-        data_offset = 8 + header_len;
-        if (data_offset > mmap.size()) throw std::runtime_error("Invalid safetensors header length");
-        Json hj = JsonParser::parse(std::string_view(reinterpret_cast<const char*>(mmap.data() + 8), header_len));
-        for (const auto& [name, info] : hj.as_obj()) {
-            if (name == "__metadata__") continue;
-            TensorMeta m;
-            m.dtype = info.at("dtype").as_str();
-            for (const auto& d : info.at("shape").as_arr()) m.shape.push_back(uint64_t(d.as_i64()));
-            const auto& offs = info.at("data_offsets").as_arr();
-            m.start = uint64_t(offs[0].as_i64());
-            m.end = uint64_t(offs[1].as_i64());
-            tensors.emplace(name, std::move(m));
+        std::vector<fs::path> shard_paths;
+        if (fs::exists(model_dir / "model.safetensors")) {
+            shard_paths.push_back(model_dir / "model.safetensors");
+        } else if (fs::exists(model_dir / "model.safetensors.index.json")) {
+            Json ij = JsonParser::parse(read_file_text(model_dir / "model.safetensors.index.json"));
+            std::map<std::string, bool> seen;
+            for (const auto& [k, v] : ij.at("weight_map").as_obj()) {
+                seen[v.as_str()] = true;
+            }
+            for (const auto& [fname, _] : seen) {
+                shard_paths.push_back(model_dir / fname);
+            }
+        } else {
+            throw std::runtime_error("No model.safetensors or model.safetensors.index.json in " + model_dir.string());
         }
+
+        for (uint32_t si = 0; si < uint32_t(shard_paths.size()); ++si) {
+            auto mm = std::make_unique<MMapFile>(shard_paths[si]);
+            if (mm->size() < 8) throw std::runtime_error("Truncated safetensors: " + shard_paths[si].string());
+            uint64_t header_len = 0;
+            std::memcpy(&header_len, mm->data(), 8);
+            uint64_t doff = 8 + header_len;
+            if (doff > mm->size()) throw std::runtime_error("Invalid safetensors header length");
+            Json hj = JsonParser::parse(std::string_view(reinterpret_cast<const char*>(mm->data() + 8), header_len));
+            for (const auto& [name, info] : hj.as_obj()) {
+                if (name == "__metadata__") continue;
+                TensorMeta m;
+                m.shard_idx = si;
+                m.dtype = info.at("dtype").as_str();
+                for (const auto& d : info.at("shape").as_arr()) m.shape.push_back(uint64_t(d.as_i64()));
+                const auto& offs = info.at("data_offsets").as_arr();
+                m.start = uint64_t(offs[0].as_i64());
+                m.end = uint64_t(offs[1].as_i64());
+                tensors.emplace(name, std::move(m));
+            }
+            shards.push_back(std::move(mm));
+            data_offsets.push_back(doff);
+        }
+    }
+
+    bool has_tensor(const std::string& name) const {
+        return tensors.count(name) > 0;
     }
 
     const uint16_t* bf16_ptr(const std::string& name, size_t expected_elems) const {
         const auto& m = tensors.at(name);
         if (m.dtype != "BF16") throw std::runtime_error("Expected BF16 tensor: " + name);
         if ((m.end - m.start) != expected_elems * 2) throw std::runtime_error("Unexpected tensor size: " + name);
-        return reinterpret_cast<const uint16_t*>(mmap.data() + data_offset + m.start);
+        return reinterpret_cast<const uint16_t*>(shards[m.shard_idx]->data() + data_offsets[m.shard_idx] + m.start);
     }
 };
 

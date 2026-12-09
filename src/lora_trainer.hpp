@@ -71,6 +71,9 @@ public:
         : eng(engine), vk(*engine.vk), cfg(engine.cfg), tcfg(tc)
     {
         if (!eng.vk) throw std::runtime_error("LoraTrainer requires Vulkan backend");
+        if (eng.has_qk_norm || cfg.q_dim != cfg.dim) {
+            throw std::runtime_error("LoraTrainer currently supports Llama/SmolLM2 and Qwen2 architectures (Qwen3 QK-norm backward not yet implemented).");
+        }
         fs::path b = eng.root_dir / "build";
         p_bwd_ce     = vk.create_pipeline(b / "bwd_cross_entropy.spv", 4, 12);
         p_bwd_rms    = vk.create_pipeline(b / "bwd_rmsnorm.spv", 5, 16);
@@ -224,10 +227,28 @@ public:
                 vk.cmd_dispatch(eng.p_rmsnorm, ds, &pc, S);
                 vk.cmd_barrier();
             }
-            // 2. Q, K, V
+            // 2. Q, K, V (+ optional Qwen2 QKV bias)
             fwd_linear(l, 0, a.norm_att, w.w_q, a.q_rot, cfg.dim, cfg.dim);
+            if (eng.has_qkv_bias) {
+                struct PC { uint32_t seq, dim; } pc{S, cfg.dim};
+                auto ds = vk.make_set(eng.p_add_bias, {a.q_rot.buffer, w.b_q.buffer});
+                vk.cmd_dispatch(eng.p_add_bias, ds, &pc, (S * cfg.dim + 255) / 256);
+                vk.cmd_barrier();
+            }
             fwd_linear(l, 1, a.norm_att, w.w_k, a.k_rot, cfg.kv_dim, cfg.dim);
+            if (eng.has_qkv_bias) {
+                struct PC { uint32_t seq, dim; } pc{S, cfg.kv_dim};
+                auto ds = vk.make_set(eng.p_add_bias, {a.k_rot.buffer, w.b_k.buffer});
+                vk.cmd_dispatch(eng.p_add_bias, ds, &pc, (S * cfg.kv_dim + 255) / 256);
+                vk.cmd_barrier();
+            }
             fwd_linear(l, 2, a.norm_att, w.w_v, a.v, cfg.kv_dim, cfg.dim);
+            if (eng.has_qkv_bias) {
+                struct PC { uint32_t seq, dim; } pc{S, cfg.kv_dim};
+                auto ds = vk.make_set(eng.p_add_bias, {a.v.buffer, w.b_v.buffer});
+                vk.cmd_dispatch(eng.p_add_bias, ds, &pc, (S * cfg.kv_dim + 255) / 256);
+                vk.cmd_barrier();
+            }
 
             // 3. Split-Half RoPE (forward, dir = +1.0, write_cache = 0)
             {
@@ -294,7 +315,7 @@ public:
             vk.cmd_dispatch(eng.p_rmsnorm, ds, &pc, S);
             vk.cmd_barrier();
         }
-        wmma_nt(norm_final, eng.vk_embed, d_logits, S, cfg.vocab_size, cfg.dim, 0.0f);
+        wmma_nt(norm_final, eng.vk_lm_head, d_logits, S, cfg.vocab_size, cfg.dim, 0.0f);
         {
             struct PC { uint32_t seq, vocab; float inv_valid; } pc{S, cfg.vocab_size, loss_scale / float(valid)};
             auto ds = vk.make_set(p_bwd_ce, {d_logits.buffer, d_targets.buffer, d_losses.buffer, d_dlogits.buffer});
@@ -305,7 +326,7 @@ public:
         // =================== EXACT 24-LAYER BACKWARD PASS ===================
         if (do_backward) {
             // Backprop LM Head -> d_dnorm -> Final RMSNorm -> d_dx
-            wmma_nn(d_dlogits, eng.vk_embed, d_dnorm, S, cfg.dim, cfg.vocab_size, 0.0f);
+            wmma_nn(d_dlogits, eng.vk_lm_head, d_dnorm, S, cfg.dim, cfg.vocab_size, 0.0f);
             {
                 struct PC { uint32_t seq, dim, w_off; float beta; } pc{S, cfg.dim, 0u, 0.0f};
                 auto ds = vk.make_set(p_bwd_rms, {d_dnorm.buffer, x_final.buffer, eng.vk_rms_final.buffer, inv_rms_final.buffer, d_dx.buffer});
@@ -474,23 +495,26 @@ public:
         auto [base_nll, valid] = run_example(ex, /*do_backward=*/true, /*zero_grads_first=*/true);
         double base_loss = base_nll / double(valid);
 
-        struct Probe { uint32_t layer; int proj; bool is_A; const char* name; };
+        struct Probe { uint32_t layer; int proj; bool is_A; std::string name; };
+        uint32_t last_l = cfg.n_layers - 1;
+        uint32_t mid_l  = cfg.n_layers / 2;
+        std::string s_last = "L" + std::to_string(last_l);
+        std::string s_mid  = "L" + std::to_string(mid_l);
         std::vector<Probe> probes = {
-            {23, 6, false, "L23.down.B"},
-            {23, 4, true,  "L23.gate.A"},
-            {23, 3, false, "L23.o.B"},
-            {23, 0, true,  "L23.q.A"},
-            {23, 1, false, "L23.k.B"},
-            {23, 2, false, "L23.v.B"},
-            {12, 0, true,  "L12.q.A"},
-            {12, 2, false, "L12.v.B"},
-            { 0, 5, true,  "L0.up.A"},
-            { 0, 0, false, "L0.q.B"},
+            {last_l, 6, false, s_last + ".down.B"},
+            {last_l, 4, true,  s_last + ".gate.A"},
+            {last_l, 3, false, s_last + ".o.B"},
+            {last_l, 0, true,  s_last + ".q.A"},
+            {last_l, 1, false, s_last + ".k.B"},
+            {last_l, 2, false, s_last + ".v.B"},
+            {mid_l,  0, true,  s_mid  + ".q.A"},
+            {mid_l,  2, false, s_mid  + ".v.B"},
+            { 0,     5, true,  "L0.up.A"},
+            { 0,     0, false, "L0.q.B"},
         };
 
-        const float eps = 0.025f;
         bool all_ok = true;
-        std::cout << "24-Layer WMMA LoRA Directional Finite-Difference Check (base loss=" << base_loss << "):\n";
+        std::cout << cfg.n_layers << "-Layer WMMA LoRA Directional Finite-Difference Check (base loss=" << base_loss << "):\n";
         for (const auto& pr : probes) {
             if (!lora[pr.layer][pr.proj].active) continue;
             auto& lp = lora[pr.layer][pr.proj];
@@ -508,17 +532,23 @@ public:
             double anal_dir = gnorm;
             for (size_t i = 0; i < n; ++i) {
                 dir[i] = (gnorm > 1e-12) ? float(grad[i] / gnorm) : 0.0f;
-                wp[i] = orig[i] + eps * dir[i];
-                wm[i] = orig[i] - eps * dir[i];
             }
-
-            vk.upload(wbuf, wp.data(), n * 4);
-            auto [lp_nll, v1] = run_example(ex, false);
-            vk.upload(wbuf, wm.data(), n * 4);
-            auto [lm_nll, v2] = run_example(ex, false);
+            // Average two central-difference radii to suppress FP16 WMMA quantization jitter across 24-36 layers
+            const float radii[2] = {0.020f, 0.030f};
+            double num_dir = 0.0;
+            for (float eps : radii) {
+                for (size_t i = 0; i < n; ++i) {
+                    wp[i] = orig[i] + eps * dir[i];
+                    wm[i] = orig[i] - eps * dir[i];
+                }
+                vk.upload(wbuf, wp.data(), n * 4);
+                auto [lp_nll, v1] = run_example(ex, false);
+                vk.upload(wbuf, wm.data(), n * 4);
+                auto [lm_nll, v2] = run_example(ex, false);
+                num_dir += 0.5 * (((lp_nll / double(v1)) - (lm_nll / double(v2))) / (2.0 * eps));
+            }
             vk.upload(wbuf, orig.data(), n * 4);
 
-            double num_dir = ((lp_nll / double(v1)) - (lm_nll / double(v2))) / (2.0 * eps);
             double abs_err = std::fabs(anal_dir - num_dir);
             double rel_err = abs_err / std::max(1e-4, std::max(std::fabs(num_dir), std::fabs(anal_dir)));
             bool ok = (rel_err < 0.12 || abs_err < 0.025);
